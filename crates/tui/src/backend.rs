@@ -2014,6 +2014,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut ops_studio: Option<crate::ops_studio::OpsStudio> = None;
     let mut accounts_studio: Option<crate::accounts_studio::AccountsStudio> = None;
     let (accounts_tx, accounts_rx) = mpsc::channel::<AccountsUpdate>();
+    let mut config_studio: Option<crate::config_studio::ConfigStudio> = None;
+    let mut last_config_error: Option<String> = state.status_message.clone();
     let mut fanout: Option<crate::fanout::FanoutStudio> = None;
     let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
     let mut fanout_refreshed = Instant::now();
@@ -2681,6 +2683,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     } else if let Some(studio) = accounts_studio.as_mut() {
                         let area = tool_area();
                         studio.render(f, area, ascii);
+                    } else if let Some(studio) = config_studio.as_mut() {
+                        let area = tool_area();
+                        let mut live_cfg = current_cfg
+                            .as_ref()
+                            .map(|c| c.get().config.clone())
+                            .unwrap_or_default();
+                        live_cfg.theme = state.theme.clone();
+                        live_cfg.keymap = state.keymap.clone();
+                        live_cfg.tui = state.tui.clone();
+                        studio.render(f, area, &live_cfg, ascii);
                     } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
                         let area = tool_area();
                         rs_studio.render(f, area, ascii);
@@ -2933,6 +2945,142 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 continue;
             }
+            if let Some(studio) = config_studio.as_mut()
+                && !matches!(event, Event::Resize(..))
+            {
+                needs_draw = true;
+                let mut live_cfg = current_cfg
+                    .as_ref()
+                    .map(|c| c.get().config.clone())
+                    .unwrap_or_default();
+                live_cfg.theme = state.theme.clone();
+                live_cfg.keymap = state.keymap.clone();
+                live_cfg.tui = state.tui.clone();
+                match studio.input(&event, &live_cfg, state.tui.mouse) {
+                    crate::config_studio::ConfigEffect::None => {}
+                    crate::config_studio::ConfigEffect::Close => {
+                        config_studio = None;
+                        state.overlay = OverlayMode::None;
+                    }
+                    crate::config_studio::ConfigEffect::Reload => {
+                        if let Some(root) = cfg_root.as_deref() {
+                            reload_config_quiet(
+                                &mut state,
+                                &mut current_cfg,
+                                &mut router,
+                                &mut guard,
+                                root,
+                                project_cfg.as_deref(),
+                                euid,
+                            );
+                        }
+                        let resolved = current_cfg.as_ref().map(|c| c.get());
+                        let fallback = resolved
+                            .as_ref()
+                            .map(|r| r.config.clone())
+                            .unwrap_or_default();
+                        studio.refresh_diagnostics(resolved, &fallback, last_config_error.clone());
+                        studio.status = Some("Reloaded configuration from disk.".into());
+                    }
+                    crate::config_studio::ConfigEffect::ApplyAndSave {
+                        edits,
+                        layout_preset,
+                    } => {
+                        for edit in &edits {
+                            match *edit {
+                                poimen_config::UserPrefEdit::ThemePreset(p) => {
+                                    state.theme.preset = p;
+                                }
+                                poimen_config::UserPrefEdit::ColorDepth(d) => {
+                                    state.theme.color_depth = d;
+                                }
+                                poimen_config::UserPrefEdit::KeymapProfile(p) => {
+                                    state.keymap.profile = p;
+                                    router.set_keymap(state.keymap.clone());
+                                }
+                                poimen_config::UserPrefEdit::LayoutPreset(p) => {
+                                    state.tui.layout_preset = p;
+                                }
+                                poimen_config::UserPrefEdit::BorderStyle(b) => {
+                                    state.tui.border_style = b;
+                                }
+                                poimen_config::UserPrefEdit::ShowTabBar(t) => {
+                                    state.tui.show_tab_bar = t;
+                                }
+                                poimen_config::UserPrefEdit::ShowFooter(f) => {
+                                    state.tui.show_footer = f;
+                                }
+                                poimen_config::UserPrefEdit::AsciiOnly(a) => {
+                                    state.tui.ascii_only = a;
+                                }
+                                poimen_config::UserPrefEdit::Mouse(m) => {
+                                    state.tui.mouse = m;
+                                    guard.set_mouse_enabled(m);
+                                }
+                            }
+                        }
+                        if let Some(preset) = layout_preset {
+                            match preset {
+                                poimen_config::LayoutPreset::Standard => {
+                                    state.sidebar_open = true;
+                                    state.tui.show_tab_bar = None;
+                                    state.tui.sidebar_width = None;
+                                }
+                                poimen_config::LayoutPreset::Focus => {
+                                    state.sidebar_open = false;
+                                    state.tui.show_tab_bar = Some(false);
+                                    state.summary.close();
+                                }
+                                poimen_config::LayoutPreset::Wide => {
+                                    state.sidebar_open = true;
+                                    state.tui.show_tab_bar = Some(true);
+                                    state.tui.sidebar_width = Some(30);
+                                }
+                                poimen_config::LayoutPreset::Review => {
+                                    state.sidebar_open = true;
+                                    state.tui.sidebar_width = Some(24);
+                                    state.tui.show_footer = true;
+                                }
+                            }
+                        }
+                        if let Some(root) = cfg_root.as_deref() {
+                            match poimen_config::edit_user_prefs(&user_file(root), edits) {
+                                Ok(_) => {
+                                    last_config_error = None;
+                                    reload_config_quiet(
+                                        &mut state,
+                                        &mut current_cfg,
+                                        &mut router,
+                                        &mut guard,
+                                        root,
+                                        project_cfg.as_deref(),
+                                        euid,
+                                    );
+                                    studio.status =
+                                        Some("Applied live & saved to config.toml.".into());
+                                }
+                                Err(e) => {
+                                    let msg = format!("save failed: {e}");
+                                    last_config_error = Some(msg.clone());
+                                    studio.status = Some(msg);
+                                }
+                            }
+                        } else {
+                            studio.status = Some("Applied live (no user config directory).".into());
+                        }
+                        let resolved = current_cfg.as_ref().map(|c| c.get());
+                        let mut fallback = resolved
+                            .as_ref()
+                            .map(|r| r.config.clone())
+                            .unwrap_or_default();
+                        fallback.theme = state.theme.clone();
+                        fallback.keymap = state.keymap.clone();
+                        fallback.tui = state.tui.clone();
+                        studio.refresh_diagnostics(resolved, &fallback, last_config_error.clone());
+                    }
+                }
+                continue;
+            }
             if let Some(studio) = accounts_studio.as_mut()
                 && !matches!(event, Event::Resize(..))
             {
@@ -3042,6 +3190,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 && roles_skills_studio.is_none()
                 && ops_studio.is_none()
                 && accounts_studio.is_none()
+                && config_studio.is_none()
                 && fanout.is_none()
             {
                 state.summary.toggle();
@@ -5176,6 +5325,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
                         Ok(PaletteCommand::OpenBacklogOverlay) => Action::OpenBacklogOverlay,
                         Ok(PaletteCommand::OpenAccountsOverlay) => Action::OpenAccountsOverlay,
+                        Ok(PaletteCommand::OpenConfig(sec)) => Action::OpenConfig(sec),
                         Ok(PaletteCommand::OpenFanout) => Action::OpenFanout,
                         Ok(PaletteCommand::OpenRunsOverlay) => Action::OpenRunsOverlay,
                         Ok(PaletteCommand::OpenEventsOverlay) => Action::OpenEventsOverlay,
@@ -6223,6 +6373,39 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     poimen_sdk::fanout::list(c, workspace.as_deref(), until)
                                 },
                             );
+                        }
+                        needs_draw = true;
+                    }
+                    Action::OpenConfig(sec) => {
+                        if config_studio.is_some() && sec.is_none() {
+                            config_studio = None;
+                        } else {
+                            let initial_section = match sec.as_deref() {
+                                Some("keys" | "keybindings" | "shortcuts") => {
+                                    crate::config_studio::ConfigSection::Keybindings
+                                }
+                                Some("layout" | "tui") => {
+                                    crate::config_studio::ConfigSection::Layout
+                                }
+                                Some("diag" | "diagnostics" | "effective") => {
+                                    crate::config_studio::ConfigSection::Diagnostics
+                                }
+                                _ => crate::config_studio::ConfigSection::Appearance,
+                            };
+                            let resolved = current_cfg.as_ref().map(|c| c.get());
+                            let mut fallback = resolved
+                                .as_ref()
+                                .map(|r| r.config.clone())
+                                .unwrap_or_else(|| active_cfg.clone());
+                            fallback.theme = state.theme.clone();
+                            fallback.keymap = state.keymap.clone();
+                            fallback.tui = state.tui.clone();
+                            config_studio = Some(crate::config_studio::ConfigStudio::open(
+                                initial_section,
+                                resolved,
+                                &fallback,
+                                last_config_error.clone(),
+                            ));
                         }
                         needs_draw = true;
                     }

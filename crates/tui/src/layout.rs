@@ -14,8 +14,8 @@ use crate::workspace_tree::{
     workspace_tree_with_sidebar,
 };
 use poimen_config::{
-    BorderStyle, KeymapConfig, MachinePresence, PatternSpec, RgbColor, ThemeConfig, ThemePreset,
-    TuiConfig, render_pattern_ascii_tree,
+    BorderStyle, KeymapConfig, MachinePresence, PatternSpec, ThemeConfig, TuiConfig,
+    render_pattern_ascii_tree,
 };
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
@@ -467,67 +467,14 @@ impl ViewState {
     }
 }
 
-struct Palette {
-    bar_bg: Color,
-    bar_fg: Color,
-    accent_pty: Color,
-    accent_nav: Color,
-    accent_prefix: Color,
-    border_inactive: Color,
-    selection_bg: Color,
-    selection_fg: Color,
-}
+type Palette = crate::theme::SemanticPalette;
 
 pub(crate) fn accent(state: &ViewState) -> Color {
-    resolve_palette(&state.theme).accent_nav
+    resolve_palette(&state.theme).border_focus
 }
 
 fn resolve_palette(theme: &ThemeConfig) -> Palette {
-    let base = match theme.preset {
-        ThemePreset::Dark => Palette {
-            bar_bg: Color::Rgb(24, 30, 42),
-            bar_fg: Color::Rgb(220, 228, 240),
-            accent_pty: Color::Rgb(46, 139, 87),
-            accent_nav: Color::Rgb(70, 110, 180),
-            accent_prefix: Color::Rgb(210, 150, 40),
-            border_inactive: Color::DarkGray,
-            selection_bg: Color::Rgb(40, 52, 72),
-            selection_fg: Color::White,
-        },
-        ThemePreset::Light => Palette {
-            bar_bg: Color::Rgb(230, 234, 240),
-            bar_fg: Color::Rgb(24, 28, 36),
-            accent_pty: Color::Rgb(26, 127, 55),
-            accent_nav: Color::Rgb(30, 90, 180),
-            accent_prefix: Color::Rgb(190, 120, 10),
-            border_inactive: Color::Gray,
-            selection_bg: Color::Rgb(200, 214, 235),
-            selection_fg: Color::Black,
-        },
-        ThemePreset::Ansi => Palette {
-            bar_bg: Color::Black,
-            bar_fg: Color::White,
-            accent_pty: Color::Green,
-            accent_nav: Color::Blue,
-            accent_prefix: Color::Yellow,
-            border_inactive: Color::DarkGray,
-            selection_bg: Color::DarkGray,
-            selection_fg: Color::White,
-        },
-    };
-    let ov = |opt: Option<RgbColor>, fallback: Color| {
-        opt.map(|c| Color::Rgb(c.r, c.g, c.b)).unwrap_or(fallback)
-    };
-    Palette {
-        bar_bg: ov(theme.bar_bg, base.bar_bg),
-        bar_fg: ov(theme.bar_fg, base.bar_fg),
-        accent_pty: ov(theme.accent_pty, base.accent_pty),
-        accent_nav: ov(theme.accent_nav, base.accent_nav),
-        accent_prefix: ov(theme.accent_prefix, base.accent_prefix),
-        border_inactive: ov(theme.border_inactive, base.border_inactive),
-        selection_bg: ov(theme.selection_bg, base.selection_bg),
-        selection_fg: ov(theme.selection_fg, base.selection_fg),
-    }
+    crate::theme::resolve(theme, false)
 }
 
 const ASCII_BORDER: border::Set<'static> = border::Set {
@@ -1894,17 +1841,19 @@ fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> St
     }
     match activity {
         AgentActivity::Waiting => Style::default()
-            .fg(palette.accent_prefix)
+            .fg(palette.status_waiting)
             .add_modifier(Modifier::BOLD),
-        AgentActivity::Error => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        AgentActivity::Error => Style::default()
+            .fg(palette.status_error)
+            .add_modifier(Modifier::BOLD),
         AgentActivity::Working => Style::default()
-            .fg(palette.accent_pty)
+            .fg(palette.status_working)
             .add_modifier(Modifier::BOLD),
-        AgentActivity::Queued => Style::default().fg(palette.accent_pty),
-        AgentActivity::Done => Style::default().fg(palette.accent_nav),
-        AgentActivity::Ongoing | AgentActivity::Settled | AgentActivity::UnknownStale => {
-            Style::default().fg(palette.border_inactive)
-        }
+        AgentActivity::Queued => Style::default().fg(palette.status_queued),
+        AgentActivity::Done => Style::default().fg(palette.status_done),
+        AgentActivity::Ongoing => Style::default().fg(palette.status_ongoing),
+        AgentActivity::Settled => Style::default().fg(palette.status_settled),
+        AgentActivity::UnknownStale => Style::default().fg(palette.status_stale),
     }
 }
 

@@ -70,6 +70,8 @@ const ENTRIES: &[Entry] = &[
     entry("Resize", "Equalize panes", "resize =", "balance reset proportions", "Reset the split proportions."),
     entry("View", "Toggle sidebar", "sidebar", "explorador barra lateral ocultar mostrar", "Show or hide the workspace explorer."),
     entry("View", "Session summary", "summary", "info inspect detalles contexto agentes sesion resumen", "Inspect environment, repository, context window, connectors, agents and files (Ctrl+I)."),
+    entry("View", "Configurations and themes", "config", "settings preferencias apariencia keybindings layout diagnostico", "Configure themes (Catppuccin / Aquamarine), shortcut profiles, layouts, and effective config (Ctrl+,)."),
+    entry("View", "Switch theme", "themes", "tema temas colores catppuccin mocha latte aquamarine dark light ansi", "Switch theme preset and color depth live with auto-save."),
     entry("View", "Reload configuration", "reload", "recargar configuracion ajustes", "Apply changes to your local configuration."),
     entry("View", "Keyboard shortcuts", "help", "ayuda teclado atajos", "View navigation keys and command examples."),
     entry("View", "Detach from Poimen", "detach", "salir desconectar", "Leave this interface and keep your sessions running."),

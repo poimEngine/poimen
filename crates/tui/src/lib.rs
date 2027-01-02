@@ -7,6 +7,7 @@ mod backend;
 pub mod capacity;
 mod chat;
 pub mod commands;
+pub mod config_studio;
 pub mod event_loop;
 pub mod fanout;
 pub mod focus;
@@ -26,6 +27,7 @@ pub mod selection;
 pub mod shortcuts;
 pub mod split;
 pub mod summary;
+pub mod theme;
 pub mod work;
 pub mod workspace_tree;
 

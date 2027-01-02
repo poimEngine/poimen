@@ -147,6 +147,61 @@ impl BorderStyle {
     }
 }
 
+/// Saved workspace shell layout preset (`14 §7`, `#649`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutPreset {
+    /// Balanced workspace: sidebar open, responsive tab bar (>= 120 cols), global footer.
+    #[default]
+    Standard,
+    /// Distraction-free Main View: sidebar collapsed, tab bar hidden.
+    Focus,
+    /// Multi-panel desktop width: wider sidebar, tab bar shown, Session Summary ready to dock.
+    Wide,
+    /// Code-review cadence: compact sidebar + footer ready for Diff/Review overlays.
+    Review,
+}
+
+impl LayoutPreset {
+    pub const ALL: &'static [Self] = &[Self::Standard, Self::Focus, Self::Wide, Self::Review];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Focus => "focus",
+            Self::Wide => "wide",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Focus => "Focus (Full Main)",
+            Self::Wide => "Wide (Docked Summary)",
+            Self::Review => "Review (Diff-First)",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" => Some(Self::Standard),
+            "focus" | "zen" | "full-main" => Some(Self::Focus),
+            "wide" | "desktop" => Some(Self::Wide),
+            "review" | "diff" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Focus,
+            Self::Focus => Self::Wide,
+            Self::Wide => Self::Review,
+            Self::Review => Self::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiConfig {
     pub sidebar_open: bool,
@@ -164,6 +219,8 @@ pub struct TuiConfig {
     pub mouse: bool,
     /// Send a terminal notification (OSC 9) when an agent you are not looking at starts waiting.
     pub attention_notify: bool,
+    /// Active workspace layout preset (`14 §7`).
+    pub layout_preset: LayoutPreset,
 }
 
 impl Default for TuiConfig {
@@ -178,6 +235,58 @@ impl Default for TuiConfig {
             show_footer: true,
             mouse: true,
             attention_notify: true,
+            layout_preset: LayoutPreset::Standard,
+        }
+    }
+}
+
+/// Terminal color depth override (`07.31`: TrueColor, 256-color, 16-color ANSI, or auto-detect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorDepth {
+    #[default]
+    Auto,
+    TrueColor,
+    Ansi256,
+    Ansi16,
+}
+
+impl ColorDepth {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::TrueColor, Self::Ansi256, Self::Ansi16];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::TrueColor => "truecolor",
+            Self::Ansi256 => "256",
+            Self::Ansi16 => "16",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (detect)",
+            Self::TrueColor => "TrueColor (24-bit)",
+            Self::Ansi256 => "256 Colors",
+            Self::Ansi16 => "16 Colors (ANSI)",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "truecolor" | "24bit" | "rgb" => Some(Self::TrueColor),
+            "256" | "ansi256" | "xterm256" => Some(Self::Ansi256),
+            "16" | "ansi16" | "ansi" => Some(Self::Ansi16),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::TrueColor,
+            Self::TrueColor => Self::Ansi256,
+            Self::Ansi256 => Self::Ansi16,
+            Self::Ansi16 => Self::Auto,
         }
     }
 }
@@ -187,24 +296,58 @@ pub enum ThemePreset {
     #[default]
     Dark,
     Light,
+    CatppuccinMocha,
+    CatppuccinLatte,
     Ansi,
 }
 
 impl ThemePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Dark,
+        Self::Light,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::Ansi,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ThemePreset::Dark => "dark",
             ThemePreset::Light => "light",
+            ThemePreset::CatppuccinMocha => "catppuccin-mocha",
+            ThemePreset::CatppuccinLatte => "catppuccin-latte",
             ThemePreset::Ansi => "ansi",
         }
     }
 
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ThemePreset::Dark => "Poimen Dark (Aquamarine)",
+            ThemePreset::Light => "Poimen Light (4.5:1)",
+            ThemePreset::CatppuccinMocha => "Catppuccin Mocha",
+            ThemePreset::CatppuccinLatte => "Catppuccin Latte (4.5:1)",
+            ThemePreset::Ansi => "ANSI 16-Color",
+        }
+    }
+
     pub fn parse_str(s: &str) -> Option<Self> {
-        match s {
-            "dark" => Some(ThemePreset::Dark),
-            "light" => Some(ThemePreset::Light),
-            "ansi" => Some(ThemePreset::Ansi),
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" | "poimen-dark" | "aquamarine" => Some(ThemePreset::Dark),
+            "light" | "poimen-light" => Some(ThemePreset::Light),
+            "catppuccin-mocha" | "mocha" => Some(ThemePreset::CatppuccinMocha),
+            "catppuccin-latte" | "latte" => Some(ThemePreset::CatppuccinLatte),
+            "ansi" | "16" => Some(ThemePreset::Ansi),
             _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemePreset::Dark => ThemePreset::Light,
+            ThemePreset::Light => ThemePreset::CatppuccinMocha,
+            ThemePreset::CatppuccinMocha => ThemePreset::CatppuccinLatte,
+            ThemePreset::CatppuccinLatte => ThemePreset::Ansi,
+            ThemePreset::Ansi => ThemePreset::Dark,
         }
     }
 }
@@ -238,6 +381,7 @@ impl fmt::Display for RgbColor {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThemeConfig {
     pub preset: ThemePreset,
+    pub color_depth: ColorDepth,
     pub bar_bg: Option<RgbColor>,
     pub bar_fg: Option<RgbColor>,
     pub accent_pty: Option<RgbColor>,
@@ -248,8 +392,51 @@ pub struct ThemeConfig {
     pub selection_fg: Option<RgbColor>,
 }
 
+/// Keyboard shortcut preset profile (`10 §2.4` & `07.9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeymapProfile {
+    #[default]
+    Default,
+    VimK9s,
+}
+
+impl KeymapProfile {
+    pub const ALL: &'static [Self] = &[Self::Default, Self::VimK9s];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::VimK9s => "vim-k9s",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Default => "Default (Standard + Hints)",
+            Self::VimK9s => "Vim / K9s / Ranger Pro",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "standard" => Some(Self::Default),
+            "vim-k9s" | "vim" | "k9s" | "ranger" => Some(Self::VimK9s),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::VimK9s,
+            Self::VimK9s => Self::Default,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeymapConfig {
+    /// Shortcut profile (`10 §2.4`: `"default"` or `"vim-k9s"`).
+    pub profile: KeymapProfile,
     /// Prefix key in PTY mode (e.g. `"ctrl-b"`, `"ctrl-a"`, `"ctrl-space"`). Never `"ctrl-c"`.
     pub prefix: String,
     pub new_session: String,
@@ -269,6 +456,7 @@ pub struct KeymapConfig {
 impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
+            profile: KeymapProfile::Default,
             prefix: "ctrl-b".to_string(),
             new_session: "n".to_string(),
             detach: "d".to_string(),
@@ -572,12 +760,14 @@ pub(crate) mod raw {
         pub show_footer: Option<bool>,
         pub mouse: Option<bool>,
         pub attention_notify: Option<bool>,
+        pub layout_preset: Option<String>,
     }
 
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct RawTheme {
         pub preset: Option<String>,
+        pub color_depth: Option<String>,
         pub bar_bg: Option<String>,
         pub bar_fg: Option<String>,
         pub accent_pty: Option<String>,
@@ -591,6 +781,7 @@ pub(crate) mod raw {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct RawKeymap {
+        pub profile: Option<String>,
         pub prefix: Option<String>,
         pub new_session: Option<String>,
         pub detach: Option<String>,
@@ -818,6 +1009,7 @@ pub(crate) struct PartialTui {
     pub show_footer: Option<bool>,
     pub mouse: Option<bool>,
     pub attention_notify: Option<bool>,
+    pub layout_preset: Option<LayoutPreset>,
 }
 
 impl PartialTui {
@@ -831,12 +1023,14 @@ impl PartialTui {
             || self.show_footer.is_some()
             || self.mouse.is_some()
             || self.attention_notify.is_some()
+            || self.layout_preset.is_some()
     }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PartialTheme {
     pub preset: Option<ThemePreset>,
+    pub color_depth: Option<ColorDepth>,
     pub bar_bg: Option<RgbColor>,
     pub bar_fg: Option<RgbColor>,
     pub accent_pty: Option<RgbColor>,
@@ -850,6 +1044,7 @@ pub(crate) struct PartialTheme {
 impl PartialTheme {
     pub(crate) fn is_set(&self) -> bool {
         self.preset.is_some()
+            || self.color_depth.is_some()
             || self.bar_bg.is_some()
             || self.bar_fg.is_some()
             || self.accent_pty.is_some()
@@ -863,6 +1058,7 @@ impl PartialTheme {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PartialKeymap {
+    pub profile: Option<KeymapProfile>,
     pub prefix: Option<String>,
     pub new_session: Option<String>,
     pub detach: Option<String>,
@@ -880,7 +1076,8 @@ pub(crate) struct PartialKeymap {
 
 impl PartialKeymap {
     pub(crate) fn is_set(&self) -> bool {
-        self.prefix.is_some()
+        self.profile.is_some()
+            || self.prefix.is_some()
             || self.new_session.is_some()
             || self.detach.is_some()
             || self.toggle_sidebar.is_some()
@@ -1199,6 +1396,15 @@ impl Partial {
                 )
             })?),
         };
+        let layout_preset = match root.tui.layout_preset {
+            None => None,
+            Some(ref s) => Some(LayoutPreset::parse_str(s).ok_or_else(|| {
+                err(
+                    Some("tui.layout_preset"),
+                    format!("unknown layout preset {s:?}; expected \"standard\", \"focus\", \"wide\" or \"review\""),
+                )
+            })?),
+        };
         let tui = PartialTui {
             sidebar_open: root.tui.sidebar_open,
             sidebar_width: root.tui.sidebar_width,
@@ -1209,6 +1415,7 @@ impl Partial {
             show_footer: root.tui.show_footer,
             mouse: root.tui.mouse,
             attention_notify: root.tui.attention_notify,
+            layout_preset,
         };
 
         let preset = match root.theme.preset {
@@ -1216,12 +1423,26 @@ impl Partial {
             Some(ref s) => Some(ThemePreset::parse_str(s).ok_or_else(|| {
                 err(
                     Some("theme.preset"),
-                    format!("unknown theme preset {s:?}; expected \"dark\", \"light\" or \"ansi\""),
+                    format!(
+                        "unknown theme preset {s:?}; expected \"dark\", \"light\", \"catppuccin-mocha\", \"catppuccin-latte\" or \"ansi\""
+                    ),
+                )
+            })?),
+        };
+        let color_depth = match root.theme.color_depth {
+            None => None,
+            Some(ref s) => Some(ColorDepth::parse_str(s).ok_or_else(|| {
+                err(
+                    Some("theme.color_depth"),
+                    format!(
+                        "unknown color depth {s:?}; expected \"auto\", \"truecolor\", \"256\" or \"16\""
+                    ),
                 )
             })?),
         };
         let theme = PartialTheme {
             preset,
+            color_depth,
             bar_bg: parse_opt_hex(root.theme.bar_bg, file, "theme.bar_bg")?,
             bar_fg: parse_opt_hex(root.theme.bar_fg, file, "theme.bar_fg")?,
             accent_pty: parse_opt_hex(root.theme.accent_pty, file, "theme.accent_pty")?,
@@ -1236,8 +1457,18 @@ impl Partial {
             selection_fg: parse_opt_hex(root.theme.selection_fg, file, "theme.selection_fg")?,
         };
 
+        let profile = match root.keymap.profile {
+            None => None,
+            Some(ref s) => Some(KeymapProfile::parse_str(s).ok_or_else(|| {
+                err(
+                    Some("keymap.profile"),
+                    format!("unknown keymap profile {s:?}; expected \"default\" or \"vim-k9s\""),
+                )
+            })?),
+        };
         let norm = |o: Option<String>| o.map(|s| s.trim().to_ascii_lowercase());
         let keymap = PartialKeymap {
+            profile,
             prefix: norm(root.keymap.prefix),
             new_session: norm(root.keymap.new_session),
             detach: norm(root.keymap.detach),
@@ -1672,8 +1903,14 @@ impl Partial {
         if other.tui.mouse.is_some() {
             self.tui.mouse = other.tui.mouse;
         }
+        if other.tui.layout_preset.is_some() {
+            self.tui.layout_preset = other.tui.layout_preset;
+        }
         if other.theme.preset.is_some() {
             self.theme.preset = other.theme.preset;
+        }
+        if other.theme.color_depth.is_some() {
+            self.theme.color_depth = other.theme.color_depth;
         }
         if other.theme.bar_bg.is_some() {
             self.theme.bar_bg = other.theme.bar_bg;
@@ -1698,6 +1935,9 @@ impl Partial {
         }
         if other.theme.selection_fg.is_some() {
             self.theme.selection_fg = other.theme.selection_fg;
+        }
+        if other.keymap.profile.is_some() {
+            self.keymap.profile = other.keymap.profile;
         }
         if other.keymap.prefix.is_some() {
             self.keymap.prefix = other.keymap.prefix;
@@ -2017,9 +2257,11 @@ impl Partial {
                     .tui
                     .attention_notify
                     .unwrap_or(base.tui.attention_notify),
+                layout_preset: self.tui.layout_preset.unwrap_or(base.tui.layout_preset),
             },
             theme: ThemeConfig {
                 preset: self.theme.preset.unwrap_or(base.theme.preset),
+                color_depth: self.theme.color_depth.unwrap_or(base.theme.color_depth),
                 bar_bg: self.theme.bar_bg.or(base.theme.bar_bg),
                 bar_fg: self.theme.bar_fg.or(base.theme.bar_fg),
                 accent_pty: self.theme.accent_pty.or(base.theme.accent_pty),
@@ -2030,6 +2272,7 @@ impl Partial {
                 selection_fg: self.theme.selection_fg.or(base.theme.selection_fg),
             },
             keymap: KeymapConfig {
+                profile: self.keymap.profile.unwrap_or(base.keymap.profile),
                 prefix: self.keymap.prefix.unwrap_or(base.keymap.prefix),
                 new_session: self.keymap.new_session.unwrap_or(base.keymap.new_session),
                 detach: self.keymap.detach.unwrap_or(base.keymap.detach),
