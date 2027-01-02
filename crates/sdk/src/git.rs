@@ -39,12 +39,23 @@ pub fn status(
     worktree: Uuid,
     deadline: Instant,
 ) -> Result<GitStatus, ControlError> {
+    status_since(client, workspace, worktree, None, deadline)
+}
+
+pub fn status_since(
+    client: &mut ControlClient,
+    workspace: &str,
+    worktree: Uuid,
+    base_rev: Option<&str>,
+    deadline: Instant,
+) -> Result<GitStatus, ControlError> {
     let mut whole: Option<GitStatus> = None;
     let mut page = None;
     loop {
         let operation = Operation::GitStatus {
             workspace: workspace.into(),
             worktree,
+            base_rev: base_rev.map(str::to_owned),
             page,
         };
         let Reply::GitStatus { status } = client.call_until(operation, deadline)? else {
@@ -75,6 +86,20 @@ pub fn diff(
     max_bytes: u32,
     deadline: Instant,
 ) -> Result<Diff, ControlError> {
+    diff_since(
+        client, workspace, worktree, entry, None, max_bytes, deadline,
+    )
+}
+
+pub fn diff_since(
+    client: &mut ControlClient,
+    workspace: &str,
+    worktree: Uuid,
+    entry: &GitEntry,
+    base_rev: Option<&str>,
+    max_bytes: u32,
+    deadline: Instant,
+) -> Result<Diff, ControlError> {
     let mut bytes = Vec::new();
     let mut page = None;
     loop {
@@ -84,6 +109,7 @@ pub fn diff(
             path: entry.path.clone(),
             renamed_from: entry.renamed_from.clone(),
             section: entry.section,
+            base_rev: base_rev.map(str::to_owned),
             max_bytes,
             page,
         };

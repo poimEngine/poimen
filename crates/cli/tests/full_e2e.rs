@@ -110,9 +110,24 @@ fn start_daemon(runtime: &Path, path_env: &str) -> DaemonGuard {
 }
 
 fn daemon_with_budget(runtime: &Path, path_env: &str, budget: Option<u32>) -> DaemonGuard {
+    daemon_with_settings(runtime, path_env, budget, None)
+}
+
+fn daemon_with_settings(
+    runtime: &Path,
+    path_env: &str,
+    budget: Option<u32>,
+    config_root: Option<&Path>,
+) -> DaemonGuard {
     fs::create_dir_all(runtime).unwrap();
     let mut command = Command::new(BIN);
     command.env_remove("POIMEN_MEMORY_BUDGET_MIB");
+    if let Some(root) = config_root {
+        command
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root);
+    }
     if let Some(cap) = budget {
         command.env("POIMEN_MEMORY_BUDGET_MIB", cap.to_string());
     }
@@ -1061,8 +1076,8 @@ wireguard_iface = "wg0"
 
     writer.write_all(b"P").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "feature-flow");
-    wait_screen_contains(&rx, &mut screen, "Delegation Tree");
+    wait_screen_contains(&rx, &mut screen, "Patterns Studio");
+    wait_screen_contains(&rx, &mut screen, "agentcoder");
 
     writer.write_all(b"T").unwrap();
     writer.flush().unwrap();
@@ -1079,15 +1094,15 @@ wireguard_iface = "wg0"
 
     writer.write_all(b"s").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "staged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " staged hello.txt");
 
     writer.write_all(b"u").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "unstaged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " unstaged hello.txt");
 
     writer.write_all(b"s").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "staged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " staged hello.txt");
 
     // Press `c` in Changes modal -> opens `:commit ` command bar -> complete message and Enter!
     writer.write_all(b"ce2e tui commit\r").unwrap();
@@ -2492,6 +2507,92 @@ fn spawn_runs_each_agent_with_its_resolved_account() {
             &["stop", s["session"].as_str().unwrap()],
         );
     }
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
+    let root = temp_dir("library");
+    let runtime = root.join("run");
+    let project = root.canonicalize().unwrap();
+    let project_str = project.to_str().unwrap();
+    let daemon = daemon_with_settings(&runtime, "/usr/bin:/bin", None, Some(&root));
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, "/usr/bin:/bin", args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["workspace", "new"]);
+    let action = |args: &[&str]| {
+        let mut cmd = vec!["library", "w1", "--project", project_str];
+        cmd.extend_from_slice(args);
+        cli(&cmd)
+    };
+    let json = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+    let name = "review";
+    let path = root.join("flow.toml");
+    let source = format!(
+        "# {}\n{}",
+        "✓".repeat(3000),
+        include_str!("../../../tests/fixtures/flows/review.toml")
+    );
+    write_private(&path, &source);
+    let personal = json(cli(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        name,
+        path.to_str().unwrap(),
+    ]));
+    let entry = json(action(&["save", name, path.to_str().unwrap()]));
+    assert_ne!(personal["id"], entry["id"]);
+    assert_eq!(
+        json(cli(&["pattern", "show", "@review"]))["pattern"]["tier"],
+        "project"
+    );
+    let id = entry["id"].as_str().unwrap();
+    let rev = entry["revision"].as_str().unwrap();
+    assert_eq!(action(&["open", id, rev]), source);
+    let copy = json(action(&["duplicate", id, rev, "copy"]));
+    assert_ne!(copy["entry"]["id"], entry["id"]);
+    let page = json(action(&["list", "reviewer", "--limit", "1"]));
+    let cursor = &page["next"];
+    let next = json(action(&[
+        "list",
+        "reviewer",
+        "--limit",
+        "1",
+        "--cursor",
+        &cursor["snapshot"].to_string(),
+        cursor["after"].as_str().unwrap(),
+    ]));
+    assert_ne!(page["entries"][0]["id"], next["entries"][0]["id"]);
+    let deleted = json(action(&["delete", id, rev]));
+    assert!(!project.join(".poimen/patterns/review.toml").exists());
+    assert_eq!(
+        json(cli(&["pattern", "show", "@review"]))["pattern"]["tier"],
+        "user"
+    );
+    let restored = json(action(&[
+        "restore",
+        id,
+        deleted["entry"]["revision"].as_str().unwrap(),
+        rev,
+    ]));
+    assert_eq!(restored["entry"]["id"], id);
+    assert_eq!(action(&["open", id]), source);
+    cli(&["pattern", "duplicate", "@review", "from-cli", "--project"]);
+    assert_eq!(
+        json(action(&["list", "from-cli"]))["entries"][0]["name"],
+        "from-cli"
+    );
+    cli(&["pattern", "delete", "from-cli", "--project"]);
+    assert_eq!(
+        json(action(&["list", "from-cli", "--deleted"]))["entries"][0]["deleted"],
+        true
+    );
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }

@@ -120,6 +120,7 @@ fn large_diffs_and_long_lists_arrive_in_pages_and_stop_at_the_limit() {
     let status = |page| Operation::GitStatus {
         workspace: "w1".into(),
         worktree: tree,
+        base_rev: None,
         page,
     };
     let Reply::GitStatus { status: first } = c.call_until(status(None), soon(5000)).unwrap() else {

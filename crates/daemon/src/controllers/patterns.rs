@@ -19,11 +19,16 @@ use uuid::Uuid;
 pub(crate) struct Frozen {
     revision: String,
     pub(crate) flow: Flow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_revision: Option<Uuid>,
 }
 
 impl Frozen {
     pub(crate) fn verify(&self) -> Result<(), ResourceError> {
         let invalid = || ResourceError::Lifecycle(Fault::InvalidGraph);
+        self.flow
+            .require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|_| invalid())?;
         let saved = self.flow.to_json().map_err(|_| invalid())?;
         if self.revision != format!("sha256:{:x}", Sha256::digest(saved)) {
             return Err(invalid());
@@ -49,6 +54,7 @@ impl Frozen {
         Ok(Self {
             revision: format!("sha256:{:x}", Sha256::digest(data)),
             flow,
+            source_revision: None,
         })
     }
 }
@@ -77,17 +83,20 @@ pub fn result_hash(payload: &str) -> String {
 
 impl CompiledPattern {
     pub fn compile(
-        flow: Flow,
+        mut flow: Flow,
         config: &Config,
         revision: &str,
         goal: &str,
     ) -> Result<Self, String> {
+        flow.require_supported_version(poimen_domain::flow::VERSION_V2)?;
         validate_request_id(revision).map_err(|_| "invalid input revision")?;
         // Task projection includes the goal twice, in its name and body.
         let goal_bytes = serde_json::to_vec(goal).map_err(|e| e.to_string())?.len();
         if goal_bytes > (poimen_protocol::MAX_FRAME_LEN - 4096) / 2 {
             return Err("goal exceeds the local resource budget".into());
         }
+        flow.validate()?;
+        config.flow.bound_attempts(&mut flow, false);
         let frozen = Frozen::new(flow)?;
         if let Some(err) = poimen_config::patterns::validate_flow_with_config(&frozen.flow, config)
             .into_iter()
@@ -161,6 +170,13 @@ impl CompiledPattern {
     pub(crate) fn enable(&mut self, uid: Uuid, profile: LaunchProfile) {
         self.plan.run_uid = uid;
         self.launch = Some(profile);
+    }
+
+    pub(crate) fn pin_source(&mut self, revision: Uuid) {
+        self.frozen.source_revision = Some(revision);
+    }
+    pub(crate) fn source_revision(&self) -> Option<Uuid> {
+        self.frozen.source_revision
     }
 
     pub fn revision(&self) -> &str {

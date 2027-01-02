@@ -16,6 +16,7 @@ fn info(state: StateInfo) -> SessionInfo {
         topology: None,
         seen_at_ms: None,
         drain: None,
+        activity: None,
     }
 }
 
@@ -381,6 +382,7 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
                 }),
                 seen_at_ms: None,
                 drain: None,
+                activity: None,
             },
         },
     };
