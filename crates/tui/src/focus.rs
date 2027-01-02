@@ -47,6 +47,7 @@ pub enum Action {
         name: String,
     },
     ToggleSidebar,
+    ToggleSummary,
     SidebarToggleSettle,
     SidebarToggleSnooze,
     SidebarCyclePresentation,
@@ -410,6 +411,7 @@ impl InputRouter {
                 KeyCode::Char(']' | 'L') => Action::NextTab,
                 KeyCode::Char('[' | 'H') => Action::PrevTab,
                 KeyCode::Char('!') => Action::JumpNextAttention,
+                KeyCode::Char('i') => Action::ToggleSummary,
                 KeyCode::Char('/') => self.enter_history(),
                 KeyCode::PageUp => {
                     self.enter_history();
@@ -432,6 +434,14 @@ impl InputRouter {
         if is_prefix {
             self.prefix_armed = true;
             return Action::PrefixChanged(true);
+        }
+
+        // Contract 05 §2: Ctrl+I opens/closes Session Summary (in terminals that distinguish
+        // Ctrl+I from Tab; Ctrl-b i works in every terminal without stealing shell Tab).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
+        {
+            return Action::ToggleSummary;
         }
 
         // Contract 10 §3.5 universal PTY Escape Hatch: Ctrl+\ exits PTY focus into NAV
@@ -473,7 +483,8 @@ impl InputRouter {
             return self.handle_leader_key(key);
         }
 
-        // Contract `02 §3.2`: Ctrl+1 / Ctrl+2 / Ctrl+3 switch Sidebar presentation in NAV.
+        // Contract `02 §3.2`: Ctrl+1 / Ctrl+2 / Ctrl+3 switch Sidebar presentation in NAV;
+        // Contract `05 §2`: Ctrl+I opens/closes Session Summary.
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('1') => {
@@ -490,6 +501,9 @@ impl InputRouter {
                     return Action::SidebarSetPresentation(
                         crate::workspace_tree::SidebarPresentation::ProjectRail,
                     );
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    return Action::ToggleSummary;
                 }
                 _ => {}
             }
@@ -529,6 +543,7 @@ impl InputRouter {
             KeyCode::Char('U') => return Action::OpenRunsOverlay,
             KeyCode::Char('E') => return Action::OpenEventsOverlay,
             KeyCode::Char('C') => return Action::OpenChat,
+            KeyCode::Char('i') => return Action::ToggleSummary,
             KeyCode::Char('?') => return Action::OpenHelpOverlay,
             KeyCode::Char('H' | '[') => return Action::PrevTab,
             KeyCode::Char('L' | ']') => return Action::NextTab,
@@ -597,6 +612,10 @@ impl InputRouter {
             (" ", 'e') => {
                 self.leader_seq.clear();
                 Action::ToggleSidebar
+            }
+            (" ", 'i') => {
+                self.leader_seq.clear();
+                Action::ToggleSummary
             }
             (" ", 'w') => {
                 self.leader_seq = " w".to_string();

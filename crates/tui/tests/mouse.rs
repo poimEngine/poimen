@@ -125,6 +125,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         selection: None,
         attention: Default::default(),
         sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)
@@ -195,17 +196,29 @@ fn sidebar_sessions_split_panes_topbar_and_footer_buttons_are_clickable_at_80x24
             Some(HitAction::ToggleFocusMode)
         );
 
-        // Every footer action button must fit and hit-test cleanly even at 80 columns!
-        for expected in [
-            HitAction::NewSession,
-            HitAction::SplitVertical,
-            HitAction::SplitHorizontal,
-            HitAction::NextPane,
-            HitAction::ToggleZoom,
-            HitAction::ToggleSidebar,
-            HitAction::ReloadConfig,
-            HitAction::QuitDetach,
-        ] {
+        // Primary footer buttons + clickable telemetry always fit at 80 cols; all 8 fit at 140 cols.
+        let expected_buttons: &[HitAction] = if w >= 120 {
+            &[
+                HitAction::NewSession,
+                HitAction::SplitVertical,
+                HitAction::SplitHorizontal,
+                HitAction::NextPane,
+                HitAction::ToggleZoom,
+                HitAction::ToggleSidebar,
+                HitAction::ReloadConfig,
+                HitAction::QuitDetach,
+                HitAction::ToggleSummary,
+            ]
+        } else {
+            &[
+                HitAction::NewSession,
+                HitAction::SplitVertical,
+                HitAction::SplitHorizontal,
+                HitAction::QuitDetach,
+                HitAction::ToggleSummary,
+            ]
+        };
+        for &expected in expected_buttons {
             let region = metrics
                 .regions
                 .iter()
@@ -273,9 +286,11 @@ fn sgr_and_x10_mouse_encoding_match_terminal_standards() {
 #[test]
 fn footer_counts_live_sessions_once_and_marks_partial_telemetry() {
     let (mut state, _, _) = split_state();
-    let (_, full) = render_metrics(&state, 80, 24);
+    let (metrics, full) = render_metrics(&state, 80, 24);
+    // Unified 1-row Global Footer (`08 §1.1 & §3`): strictly 2 rows of fixed chrome at 80x24.
+    assert_eq!(metrics.pane_area.height, 22);
     assert!(
-        full.contains("Sessions 2  |  PIDs 2  |  RAM 20.0 MiB"),
+        full.contains("Sessions 2 | PIDs 2 | RAM 20.0 MiB"),
         "{full}"
     );
     state.sessions[1].child_pid = state.sessions[0].child_pid;
@@ -284,17 +299,24 @@ fn footer_counts_live_sessions_once_and_marks_partial_telemetry() {
     state.focus = FocusMode::Command;
     let (_, partial) = render_metrics(&state, 80, 24);
     assert!(
-        partial.contains("Sessions 2  |  PIDs 1  |  RAM 8.0 MiB + ?"),
+        partial.contains("Sessions 2 | PIDs 1 | RAM 8.0 MiB + ?"),
         "{partial}"
     );
     state.sessions[1].child_pid = None;
     let (_, compact) = render_metrics(&state, 48, 20);
-    assert!(compact.contains("PTY 2 | PID 1+? | RAM 8.0 MiB + ?"));
+    assert!(
+        compact.contains("PTY 2 | PID 1+? | RAM 8.0 MiB + ?"),
+        "{compact}"
+    );
     state.sessions[1].state = StateInfo::Failed;
     let (_, live) = render_metrics(&state, 80, 24);
-    assert!(live.contains("Sessions 1  |  PIDs 1  |  RAM 8.0 MiB"));
+    assert!(live.contains("Sessions 1 | PIDs 1 | RAM 8.0 MiB"), "{live}");
     state.tui.show_footer = false;
-    assert!(!render_metrics(&state, 80, 24).1.contains("All PTYs"));
+    let (no_foot_metrics, no_foot) = render_metrics(&state, 80, 24);
+    assert!(!no_foot.contains("Sessions 1 | PIDs 1"));
+    assert_eq!(no_foot_metrics.pane_area.height, 22); // Command bar still visible (1 row)
+    state.focus = FocusMode::Pty;
+    assert_eq!(render_metrics(&state, 80, 24).0.pane_area.height, 23);
 }
 
 #[test]

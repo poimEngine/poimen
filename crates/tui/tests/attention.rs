@@ -256,6 +256,7 @@ fn global_attention_inbox_renders_20_mixed_agents_with_trailing_status_at_80x24_
         selection: None,
         attention: inbox,
         sidebar: Default::default(),
+        summary: Default::default(),
     };
 
     let backend = TestBackend::new(80, 24);

@@ -158,6 +158,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         selection: None,
         attention: Default::default(),
         sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
@@ -869,6 +870,8 @@ fn active_tab_shortcuts_distinguish_shifted_keys_from_pane_actions() {
 #[test]
 fn tab_strip_follows_the_active_tab_and_reserves_clickable_controls() {
     let (mut state, w1, ..) = multi_workspace_state();
+    // Tab bar is optional at < 120 cols (`14 §2`); enable explicitly to verify 80x24 strip layout.
+    state.tui.show_tab_bar = Some(true);
     let last = TabId::new(w1, 24);
     for number in 4..=24 {
         let mut s = state.sessions[0].clone();
@@ -1082,9 +1085,17 @@ fn compact_pty_header_identifies_the_focused_tab_and_session() {
         state.ascii_only = ascii;
         let (_, screen) = render_metrics(&state, 80, 24);
         let header = screen.lines().next().unwrap();
-        assert!(header.contains("w2:t3 s3"), "{header}");
+        // Human-first Top Chrome (`14 §2`, `#647`): named agents show human name without `w2:t3 s3`.
+        assert!(header.contains("reviewer"), "{header}");
+        assert!(!header.contains("w2:t3 s3"), "{header}");
+        assert!(header.contains("[i]"), "{header}");
         assert!(header.contains("[Network]"), "{header}");
     }
+    // Unnamed shells fall back cleanly to `{tab} {session}`.
+    state.sessions[2].agent_name = None;
+    let (_, unnamed) = render_metrics(&state, 80, 24);
+    let header = unnamed.lines().next().unwrap();
+    assert!(header.contains("w2:t3 s3"), "{header}");
 }
 
 #[test]
@@ -1568,4 +1579,162 @@ fn chat_threads_surface_in_workspaces_agents_and_attention_badge_with_trailing_s
         r,
         TreeRow::Thread { thread, .. } if *thread == working_tid
     )));
+}
+
+#[test]
+fn shell_80x24_uses_strictly_two_chrome_rows_and_optional_tab_bar_at_120_cols() {
+    let (mut state, ..) = multi_workspace_state();
+    // Default at 80x24: Top Chrome (row 0) + Unified Global Footer (row 23) => 22 rows for content!
+    let (m80, s80) = render_metrics(&state, 80, 24);
+    assert_eq!(
+        m80.pane_area.height, 22,
+        "80x24 must have 2 chrome rows:\n{s80}"
+    );
+    assert!(
+        !s80.contains("All PTYs"),
+        "separate summary bar must be gone:\n{s80}"
+    );
+    assert!(s80.contains("Sessions 3 | PIDs 3 | RAM 50.0 MiB"), "{s80}");
+    assert!(
+        m80.regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleSummary && r.rect.y == 0),
+        "top chrome [i] button must hit-test to ToggleSummary"
+    );
+    assert!(
+        m80.regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleSummary && r.rect.y == 23),
+        "global footer telemetry must hit-test to ToggleSummary"
+    );
+
+    // Default at 120x30: optional tab strip appears automatically (3 rows chrome).
+    let (m120, s120) = render_metrics(&state, 120, 30);
+    assert_eq!(
+        m120.pane_area.height, 27,
+        "120x30 should show tab bar:\n{s120}"
+    );
+    assert!(s120.contains("[+Tab]"), "{s120}");
+
+    // Explicit config overrides responsive default (`14 §2`).
+    state.tui.show_tab_bar = Some(false);
+    let (m140_off, _) = render_metrics(&state, 140, 40);
+    assert_eq!(m140_off.pane_area.height, 38);
+
+    state.tui.show_tab_bar = Some(true);
+    let (m80_on, s80_on) = render_metrics(&state, 80, 24);
+    assert_eq!(m80_on.pane_area.height, 21);
+    assert!(s80_on.contains("[+Tab]"), "{s80_on}");
+}
+
+#[test]
+fn session_summary_05_renders_all_sections_docks_at_140_collapses_on_narrow_or_splits_and_zooms() {
+    // Verify triggers: Ctrl+I, Ctrl-b i, NAV `i`, `<Space> i`, and `:summary`/`:info`/`:inspect`.
+    let mut router = InputRouter::default();
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+        Action::ToggleSummary
+    );
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    router.focus = FocusMode::Nav;
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    router.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    for cmd in [":summary", ":info", ":inspect", ":session"] {
+        assert_eq!(
+            parse_command(cmd),
+            Ok(PaletteCommand::ToggleSummary),
+            "{cmd}"
+        );
+    }
+
+    let (mut state, ..) = multi_workspace_state();
+    state.sessions[0].names.workspace = Some("api".into());
+    state.sessions[0].names.tab = Some("build".into());
+    state.summary.open_view();
+    state.summary.cwd = Some("/tmp/poimen-work".into());
+    state.summary.context_tokens = Some((42_000, 200_000));
+    state.summary.linked_work.push("PR #647 (open)".into());
+    state.summary.file_activity.push((
+        "crates/tui/src/summary.rs".into(),
+        "created".into(),
+        "lead".into(),
+    ));
+
+    // Wide terminal (>= 140 cols, single pane): docked right Secondary panel beside Main View!
+    let (m_dock, s_dock) = render_metrics(&state, 150, 45);
+    assert!(
+        m_dock.sidebar_rect.is_some(),
+        "sidebar stays visible when docked"
+    );
+    assert!(
+        m_dock.pane_area.width < 150 - 30 - 40,
+        "pane_area must shrink to make room for docked 46-col summary (got {})",
+        m_dock.pane_area.width
+    );
+    assert!(s_dock.contains("Session Summary (Ctrl+I)"), "{s_dock}");
+    // All 7 mandatory `05 §3` sections present!
+    for section in [
+        "Environment",
+        "IDs:       s1 · w1:t1 · w1:p1 · RW",
+        "Process:   pid 1001 · RAM 16.0 MiB",
+        "Folder:    /tmp/poimen-work",
+        "Repository & Work",
+        "PR #647 (open)",
+        "Context Window",
+        "21.0%",
+        "Auto-Compact Buffer",
+        "Free Space",
+        "Connectors",
+        "Agents (2)",
+        "File Activity",
+        "crates/tui/src/summary.rs",
+    ] {
+        assert!(
+            s_dock.contains(section),
+            "missing {section:?} in:\n{s_dock}"
+        );
+    }
+
+    // Narrow 80x24: auto-collapses into modal overlay, 100% pure ASCII in `--ascii` mode!
+    state.ascii_only = true;
+    let (m_narrow, s_narrow) = render_metrics(&state, 80, 24);
+    assert!(
+        s_narrow.is_ascii(),
+        "ASCII summary must stay pure ASCII:\n{s_narrow}"
+    );
+    assert!(
+        s_narrow.contains("Session Summary | j/k scroll | [z:zoom] | Esc close"),
+        "{s_narrow}"
+    );
+    assert!(
+        m_narrow.sidebar_rect.is_none(),
+        "modal clears background hit regions"
+    );
+
+    // Full-screen zoom (`z`) fills area cleanly.
+    state.summary.toggle_zoom();
+    let (_, s_zoom) = render_metrics(&state, 80, 24);
+    assert!(s_zoom.is_ascii(), "{s_zoom}");
+    assert!(s_zoom.contains("[z:restore]"), "{s_zoom}");
+
+    // Active PTY split at 160x40 also auto-collapses dock into modal (`#647`).
+    state.summary.toggle_zoom();
+    state
+        .panes
+        .split_focused(poimen_tui::split::SplitAxis::Vertical, SessionId::new(2));
+    assert!(!state.summary.is_docked(
+        ratatui::layout::Rect::new(0, 0, 160, 40),
+        state.panes.pane_count()
+    ));
 }

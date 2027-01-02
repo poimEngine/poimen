@@ -204,6 +204,7 @@ fn hosts() -> ViewState {
         selection: None,
         attention: Default::default(),
         sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: builtin_patterns().values().cloned().collect(),
     }
 }

@@ -63,6 +63,7 @@ const ENTRIES: &[Entry] = &[
     entry("Resize", "Make pane shorter", "resize -", "decrease height", "Give this pane fewer rows."),
     entry("Resize", "Equalize panes", "resize =", "balance reset proportions", "Reset the split proportions."),
     entry("View", "Toggle sidebar", "sidebar", "explorador barra lateral ocultar mostrar", "Show or hide the workspace explorer."),
+    entry("View", "Session summary", "summary", "info inspect detalles contexto agentes sesion resumen", "Inspect environment, repository, context window, connectors, agents and files (Ctrl+I)."),
     entry("View", "Reload configuration", "reload", "recargar configuracion ajustes", "Apply changes to your local configuration."),
     entry("View", "Keyboard shortcuts", "help", "ayuda teclado atajos", "View navigation keys and command examples."),
     entry("View", "Detach from Poimen", "detach", "salir desconectar", "Leave this interface and keep your sessions running."),

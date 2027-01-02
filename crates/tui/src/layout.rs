@@ -240,6 +240,8 @@ pub struct ViewState {
     pub attention: crate::attention::AttentionInbox,
     /// Sidebar `02` presentation, grouping, filter, Settle, and Snooze state (#645).
     pub sidebar: SidebarState,
+    /// Contract `05` Session Summary view (`Ctrl+I`, `Ctrl-b i`, `i`, `:summary`, #647).
+    pub summary: crate::summary::SessionSummaryState,
 }
 
 /// Scrolled view of one pane's history, with the last search.
@@ -337,6 +339,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  C / :chat      Thread | F1 actions | Tab Terminal/Chat | Ctrl-O files | ? help",
+    "  Ctrl-I / Ctrl-b i / i / :summary  Session summary inspector (docked >= 140 cols, z zoom)",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
@@ -601,6 +604,7 @@ pub enum HitAction {
     OpenSsh,
     OpenPatternsOverlay,
     OpenHelpOverlay,
+    ToggleSummary,
     CloseOverlay,
     SpawnRoleIndex(usize),
     ToggleSkillIndex(usize),
@@ -685,6 +689,32 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
     render_with_layout(frame, state).panes
 }
 
+/// Render `05 Session Summary` as a standalone modal over full-screen `:chat` (`05 §2`).
+pub(crate) fn render_summary_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    metrics: &mut LayoutMetrics,
+) {
+    let palette = resolve_palette(&state.theme);
+    frame
+        .buffer_mut()
+        .set_style(area, Style::default().add_modifier(Modifier::DIM));
+    metrics.regions.clear();
+    metrics.sidebar_rect = None;
+    metrics.agents_rect = None;
+    metrics.diff_rect = None;
+    crate::summary::render(
+        frame,
+        area,
+        state,
+        active_border_set(state),
+        palette.accent_nav,
+        false,
+        &mut metrics.regions,
+    );
+}
+
 /// Render the full workspace shell and return both inner pane rects and exact clickable hit regions.
 pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMetrics {
     render_within(frame, frame.area(), state, true)
@@ -700,21 +730,22 @@ pub(crate) fn render_within(
     let mut metrics = LayoutMetrics::default();
 
     let top_h = if state.tui.show_top_bar { 1 } else { 0 };
-    let show_tab_bar = state.tui.show_top_bar && state.has_topology();
+    // Contract `14 §2`: tab bar is optional; responsive default keeps 80x24 at 2 rows of chrome.
+    let show_tab_bar = state.tui.show_top_bar
+        && state.has_topology()
+        && state.tui.show_tab_bar.unwrap_or(area.width >= 120);
     let tab_h = if show_tab_bar { 1 } else { 0 };
     let foot_h = u16::from(
         state.tui.show_footer
             || state.status_message.is_some()
             || matches!(state.focus, FocusMode::Command | FocusMode::Filter),
     );
-    let stats_h = summary_height(area, state);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(top_h),
             Constraint::Length(tab_h),
             Constraint::Min(3),
-            Constraint::Length(stats_h),
             Constraint::Length(foot_h),
         ])
         .split(area);
@@ -726,7 +757,7 @@ pub(crate) fn render_within(
         render_tab_bar(frame, vertical[1], state, &palette, &mut metrics.regions);
     }
 
-    let pane_area = if state.sidebar_open && vertical[2].width >= 48 {
+    let main_area = if state.sidebar_open && vertical[2].width >= 48 {
         let default_w = if vertical[2].width >= 120 { 30 } else { 22 };
         let sidebar_w = state
             .tui
@@ -748,6 +779,23 @@ pub(crate) fn render_within(
         vertical[2]
     };
 
+    // Contract `14 §6` & `05`: dock Session Summary on the right when >= 140 cols & single pane.
+    let summary_docked = state.overlay == OverlayMode::None
+        && state.summary.is_docked(area, state.panes.pane_count())
+        && main_area.width >= crate::summary::DOCK_WIDTH + 30;
+    let (pane_area, summary_dock_area) = if summary_docked {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(30),
+                Constraint::Length(crate::summary::DOCK_WIDTH),
+            ])
+            .split(main_area);
+        (split[0], Some(split[1]))
+    } else {
+        (main_area, None)
+    };
+
     metrics.pane_area = pane_area;
     metrics.panes = render_panes(
         frame,
@@ -757,11 +805,19 @@ pub(crate) fn render_within(
         &mut metrics.regions,
         shell_focused,
     );
-    if stats_h > 0 {
-        render_summary(frame, vertical[3], state, false);
+    if let Some(dock_rect) = summary_dock_area {
+        crate::summary::render(
+            frame,
+            dock_rect,
+            state,
+            active_border_set(state),
+            palette.accent_nav,
+            true,
+            &mut metrics.regions,
+        );
     }
     if foot_h > 0 {
-        render_footer(frame, vertical[4], state, &palette, &mut metrics.regions);
+        render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
     }
     if state.overlay != OverlayMode::None {
         // Preserve pane geometry for PTY resizes, but only expose modal actions.
@@ -773,6 +829,23 @@ pub(crate) fn render_within(
         metrics.agents_rect = None;
         metrics.diff_rect = None;
         render_modal_overlay(frame, area, state, &palette, &mut metrics);
+    } else if state.summary.open && !summary_docked {
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().add_modifier(Modifier::DIM));
+        metrics.regions.clear();
+        metrics.sidebar_rect = None;
+        metrics.agents_rect = None;
+        metrics.diff_rect = None;
+        crate::summary::render(
+            frame,
+            area,
+            state,
+            active_border_set(state),
+            palette.accent_nav,
+            false,
+            &mut metrics.regions,
+        );
     }
     metrics
 }
@@ -799,13 +872,20 @@ fn render_top_bar(
     let active_label = match state.active_session() {
         Some(s) => match (s.tab, s.child_pid) {
             (Some(tab), _) => {
-                let name = s
-                    .names
-                    .workspace
+                // Human-first top chrome (`14 §2`, `#647`): prefer human names over `w1:t1 s1`.
+                let ws_name = s.names.workspace.as_deref().map(|n| fit_label(n, 12));
+                let leaf = s
+                    .agent_name
                     .as_deref()
-                    .map(|name| format!("{} ", fit_label(name, 12)))
-                    .unwrap_or_default();
-                format!("{name}{tab} {}", s.id)
+                    .or(s.names.pane.as_deref())
+                    .or(s.names.tab.as_deref())
+                    .map(|n| fit_label(n, 14));
+                match (ws_name, leaf) {
+                    (Some(w), Some(l)) => format!("{w} / {l}"),
+                    (Some(w), None) => w,
+                    (None, Some(l)) => l,
+                    (None, None) => format!("{tab} {}", s.id),
+                }
             }
             (None, Some(pid)) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
             (None, None) => format!("{} [{}]", s.id, short_state(&s.state)),
@@ -962,22 +1042,18 @@ fn render_top_bar(
     }
 
     let mut line = Line::from(spans);
-    if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
+    if !state.has_topology()
+        && let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes)
+    {
         let size = format_bytes_human(bytes);
-        let memory = format!(" | mem: {size}");
-        // Keep the four compact header actions visible before adding memory.
-        let room = usize::from(area.width).saturating_sub(line.width() + 28);
-        if !state.has_topology() || memory.len() <= room {
-            line.push_span(memory);
-        } else if size.len() < room {
-            line.push_span(format!(" {size}"));
-        }
+        line.push_span(format!(" | mem: {size}"));
     }
     let used = line.width() as u16;
     frame.render_widget(Paragraph::new(line).style(bar_style), area);
     if state.has_topology() {
         let actions = [
             ("[?]", HitAction::OpenHelpOverlay),
+            ("[i]", HitAction::ToggleSummary),
             ("[Network]", HitAction::OpenNetwork),
             ("[Hosts]", HitAction::OpenMachinesOverlay),
             ("[SSH]", HitAction::OpenSsh),
@@ -988,7 +1064,7 @@ fn render_top_bar(
             ("[Patterns]", HitAction::OpenPatternsOverlay),
         ];
         let actions = if area.width < 100 {
-            &actions[..4]
+            &actions[..5]
         } else {
             &actions[..]
         };
@@ -2032,29 +2108,34 @@ fn render_terminal_pane(
     };
     let title = match state.session_by_id(session_id) {
         Some(s) => {
-            let pane_part = match (s.names.pane.as_deref(), s.pane_id.as_deref()) {
-                (Some(n), Some(p)) => format!(" {n} [{p}]"),
-                (Some(n), None) => format!(" {n}"),
-                (None, Some(p)) => format!(" [{p}]"),
-                (None, None) => String::new(),
-            };
+            // Human-first terminal header (`#647`): move technical IDs & PID to `05 Session Summary`.
+            let sep = if ascii { " - " } else { " · " };
             let mark_part = s.mark.map(|m| format!("[{m}] ")).unwrap_or_default();
-            let agent_part = s
-                .agent_name
-                .as_deref()
-                .map(|a| format!(" @{a}"))
-                .unwrap_or_default();
-            match s.child_pid {
-                Some(pid) => {
-                    format!(
-                        " {mark_part}{}{agent_part}{pane_part} (pid {pid}){ro_tag}{zoom_tag} ",
-                        s.id
-                    )
+            let human_name = match (s.agent_name.as_deref(), s.names.pane.as_deref()) {
+                (Some(a), Some(p)) if a != p => Some(format!("@{a}{sep}{p}")),
+                (Some(a), _) => Some(format!("@{a}")),
+                (None, Some(p)) => Some(p.to_string()),
+                (None, None) => s.names.tab.clone(),
+            };
+            match human_name {
+                Some(name) => {
+                    let prov = s
+                        .agent_provider
+                        .as_deref()
+                        .map(|p| {
+                            format!("{sep}{}", crate::workspace_tree::canonical_provider_name(p))
+                        })
+                        .unwrap_or_default();
+                    format!(" {mark_part}{name}{prov}{ro_tag}{zoom_tag} ")
                 }
-                None => format!(
-                    " {mark_part}{}{agent_part}{pane_part}{ro_tag}{zoom_tag} ",
-                    s.id
-                ),
+                None => {
+                    let fallback = s
+                        .pane_id
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| s.id.to_string());
+                    format!(" {mark_part}{fallback}{ro_tag}{zoom_tag} ")
+                }
             }
         }
         None => format!(" {session_id}{ro_tag}{zoom_tag} "),
@@ -2178,7 +2259,7 @@ pub(crate) fn tool_area_within(
     area
 }
 
-fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_thread: bool) {
+fn telemetry_counts(state: &ViewState) -> (usize, String, String) {
     // The daemon supplies one row per live terminal session, independent of
     // the selected workspace, panes and the presentation of a conversation.
     let mut sessions = BTreeSet::new();
@@ -2216,10 +2297,43 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_t
         n if n < count => format!("{} + ?", format_bytes_human(memory)),
         _ => format_bytes_human(memory),
     };
+    (count, processes, ram)
+}
+
+fn footer_telemetry(
+    state: &ViewState,
+    active_thread: bool,
+    max_width: u16,
+    allow_wide: bool,
+) -> Option<String> {
+    let (count, processes, ram) = telemetry_counts(state);
+    let threads = state
+        .sidebar
+        .chat_threads
+        .len()
+        .max(usize::from(active_thread));
+    let wide = if threads > 0 {
+        format!("Threads {threads} | PTY {count} | PID {processes} | RAM {ram}")
+    } else {
+        format!("Sessions {count} | PIDs {processes} | RAM {ram}")
+    };
+    if allow_wide && wide.len() <= usize::from(max_width) {
+        return Some(wide);
+    }
+    let compact = if threads > 0 {
+        format!("{threads}t PTY {count} | PID {processes} | RAM {ram}")
+    } else {
+        format!("PTY {count} | PID {processes} | RAM {ram}")
+    };
+    (compact.len() <= usize::from(max_width)).then_some(compact)
+}
+
+fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_thread: bool) {
+    let (count, processes, ram) = telemetry_counts(state);
     let text = if active_thread && area.width >= 64 {
-        format!(" Open thread 1  |  PTY sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+        format!(" Open thread 1 | PTY sessions {count} | PIDs {processes} | RAM {ram}")
     } else if area.width >= 64 {
-        format!(" All PTYs  |  Sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+        format!(" All PTYs | Sessions {count} | PIDs {processes} | RAM {ram}")
     } else if active_thread {
         format!(" 1 thread PTY {count} PID {processes} RAM {ram}")
     } else {
@@ -2229,6 +2343,28 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_t
         Paragraph::new(text).style(Style::default().add_modifier(Modifier::BOLD)),
         area,
     );
+}
+
+fn draw_footer_telemetry(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text: &str,
+    style: Style,
+    regions: &mut Vec<HitRegion>,
+) {
+    if area.height == 0 || text.is_empty() {
+        return;
+    }
+    let w = (text.len() as u16).min(area.width);
+    let rect = Rect::new(area.right().saturating_sub(w), area.y, w, 1);
+    frame.render_widget(
+        Paragraph::new(text).style(style.add_modifier(Modifier::BOLD)),
+        rect,
+    );
+    regions.push(HitRegion {
+        rect,
+        action: HitAction::ToggleSummary,
+    });
 }
 
 fn render_footer(
@@ -2246,13 +2382,31 @@ fn render_footer(
     };
 
     if state.focus == FocusMode::Command {
+        let base = format!(" :{}", state.command_input);
+        let base_w = Span::raw(&base).width() as u16;
+        let telem = if state.tui.show_footer && area.width >= 40 {
+            let budget = area.width.saturating_sub(base_w.saturating_add(2));
+            footer_telemetry(state, false, budget, area.width >= 76)
+        } else {
+            None
+        };
+        let left_w = area
+            .width
+            .saturating_sub(telem.as_ref().map_or(0, |t| t.len() as u16 + 2));
         let hint = if state.command_input.starts_with("rename ") {
             "Enter save | Ctrl-u clear | Esc cancel"
         } else {
-            "actions | ws new | tab rename | tab close | ws close | help"
+            "actions | summary | ws new | tab rename | help"
         };
-        let prompt = format!(" :{}  {hint}", state.command_input);
+        let prompt = if usize::from(left_w) > usize::from(base_w) + 6 {
+            fit_label(&format!("{base}  {hint}"), left_w)
+        } else {
+            fit_label(&base, left_w)
+        };
         frame.render_widget(Paragraph::new(prompt).style(style), area);
+        if let Some(telem) = telem {
+            draw_footer_telemetry(frame, area, &telem, style, regions);
+        }
         if area.width > 2 && area.height > 0 {
             let cx = area
                 .x
@@ -2306,7 +2460,7 @@ fn render_footer(
 
     if !state.leader_seq.is_empty() {
         let hint = match state.leader_seq.as_str() {
-            " " => " <Space>: e explorer | w window/ws | t tab | a agent | c config",
+            " " => " <Space>: e explorer | i summary | w window/ws | t tab | a agent | c config",
             " r" => " <Space>r: r rename | l roles | n new-role | s spawn",
             " w" => " <Space>w: v/s split | w pane | z zoom | n new-ws | x close-ws | q stop",
             " t" => " <Space>t: n new | r rename | x close | l next | h prev",
@@ -2370,6 +2524,11 @@ fn render_footer(
             (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
         ]);
     } else if modern && nav {
+        buttons.extend([
+            ("[: Cmd]".into(), HitAction::OpenCommandPalette),
+            (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
+            ("[i Info]".into(), HitAction::ToggleSummary),
+        ]);
         if state.sidebar_open {
             let rows = state.tree_rows();
             let row = rows.get(state.tree_selected);
@@ -2384,25 +2543,41 @@ fn render_footer(
             }
         }
         buttons.extend([
-            ("[: Cmd]".into(), HitAction::OpenCommandPalette),
             ("[? Help]".into(), HitAction::OpenHelpOverlay),
             (
                 format!("[{} Side]", km.toggle_sidebar),
                 HitAction::ToggleSidebar,
             ),
-            (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
         ]);
-    } else {
-        let wide = area.width >= 96;
-        if modern {
-            buttons.push((
+    } else if modern {
+        buttons.extend([
+            (
                 format!("[{} Nav]", km.focus_nav),
                 HitAction::ToggleFocusMode,
-            ));
-        }
-        let (vertical, horizontal) = if modern {
-            (" | split", " - split")
-        } else if wide {
+            ),
+            (format!("[{} detach]", km.detach), HitAction::QuitDetach),
+            ("[i info]".into(), HitAction::ToggleSummary),
+            (format!("[{} new]", km.new_session), HitAction::NewSession),
+            (
+                format!("[{} | split]", km.split_vertical),
+                HitAction::SplitVertical,
+            ),
+            (
+                format!("[{} - split]", km.split_horizontal),
+                HitAction::SplitHorizontal,
+            ),
+            (format!("[{} pane]", km.next_pane), HitAction::NextPane),
+            (format!("[{} zoom]", km.zoom_pane), HitAction::ToggleZoom),
+            (
+                format!("[{} side]", km.toggle_sidebar),
+                HitAction::ToggleSidebar,
+            ),
+            ("[: cmd]".into(), HitAction::OpenCommandPalette),
+            ("[? help]".into(), HitAction::OpenHelpOverlay),
+        ]);
+    } else {
+        let wide = area.width >= 125;
+        let (vertical, horizontal) = if wide {
             (" vsplit", " hsplit")
         } else {
             ("|", "-")
@@ -2417,54 +2592,58 @@ fn render_footer(
                 format!("[{}{horizontal}]", km.split_horizontal),
                 HitAction::SplitHorizontal,
             ),
-        ]);
-        if modern {
-            buttons.push((format!("[{} detach]", km.detach), HitAction::QuitDetach));
-        }
-        buttons.extend([
+            (format!("[{} detach]", km.detach), HitAction::QuitDetach),
             (format!("[{} pane]", km.next_pane), HitAction::NextPane),
             (format!("[{} zoom]", km.zoom_pane), HitAction::ToggleZoom),
             (
                 format!("[{} side]", km.toggle_sidebar),
                 HitAction::ToggleSidebar,
             ),
+            (
+                format!("[{} reload]", km.reload_config),
+                HitAction::ReloadConfig,
+            ),
         ]);
-        if !modern {
-            buttons.push((format!("[{} detach]", km.detach), HitAction::QuitDetach));
-        }
-        buttons.push((
-            format!("[{} reload]", km.reload_config),
-            HitAction::ReloadConfig,
-        ));
-        if wide {
-            buttons.extend([
-                ("[: cmd]".into(), HitAction::OpenCommandPalette),
-                ("[R roles]".into(), HitAction::OpenRolesOverlay),
-                ("[S skills]".into(), HitAction::OpenSkillsOverlay),
-                ("[? help]".into(), HitAction::OpenHelpOverlay),
-            ]);
-        }
     }
 
-    // Make room for Detach even with longer custom keys such as Ctrl-space.
-    if modern
-        && let Some(end) = buttons
+    // Reserve space for right-aligned global telemetry (Contract `08 §1.1 & §3`) while
+    // guaranteeing primary buttons up through Detach always remain visible.
+    let mandatory_end = buttons
+        .iter()
+        .position(|(_, a)| *a == HitAction::QuitDetach)
+        .unwrap_or(buttons.len().saturating_sub(1));
+    let mut mandatory_w = lead.chars().count()
+        + mandatory_end
+        + buttons[..=mandatory_end]
             .iter()
-            .position(|(_, a)| *a == HitAction::QuitDetach)
-    {
-        let needed = lead.len() + end + buttons[..=end].iter().map(|(s, _)| s.len()).sum::<usize>();
-        if needed > usize::from(area.width) {
-            for (label, action) in &mut buttons[..end] {
-                match action {
-                    HitAction::SplitVertical => *label = format!("[{}|]", km.split_vertical),
-                    HitAction::SplitHorizontal => *label = format!("[{}-]", km.split_horizontal),
-                    HitAction::CloseWorkspace(_) => *label = "[D Close WS]".into(),
-                    HitAction::ToggleSidebar => *label = format!("[{}]", km.toggle_sidebar),
-                    _ => {}
-                }
+            .map(|(s, _)| s.chars().count())
+            .sum::<usize>();
+    if mandatory_w > usize::from(area.width) {
+        for (label, action) in &mut buttons[..=mandatory_end] {
+            match action {
+                HitAction::SplitVertical => *label = format!("[{}|]", km.split_vertical),
+                HitAction::SplitHorizontal => *label = format!("[{}-]", km.split_horizontal),
+                HitAction::CloseWorkspace(_) => *label = "[D Close WS]".into(),
+                HitAction::ToggleSidebar => *label = format!("[{}]", km.toggle_sidebar),
+                _ => {}
             }
         }
+        mandatory_w = lead.chars().count()
+            + mandatory_end
+            + buttons[..=mandatory_end]
+                .iter()
+                .map(|(s, _)| s.chars().count())
+                .sum::<usize>();
     }
+
+    let telem = if state.tui.show_footer && area.width >= 40 {
+        let budget = area
+            .width
+            .saturating_sub((mandatory_w as u16).saturating_add(1));
+        footer_telemetry(state, false, budget, area.width >= 76)
+    } else {
+        None
+    };
 
     let btn_style = if ascii {
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -2477,7 +2656,10 @@ fn render_footer(
 
     let mut spans = vec![Span::raw(lead.clone())];
     let mut cursor_x = area.x.saturating_add(lead.chars().count() as u16);
-    let area_right = area.x.saturating_add(area.width);
+    let area_right = area
+        .x
+        .saturating_add(area.width)
+        .saturating_sub(telem.as_ref().map_or(0, |t| t.len() as u16 + 1));
 
     for (idx, (label, action)) in buttons.into_iter().enumerate() {
         if idx > 0 {
@@ -2485,7 +2667,10 @@ fn render_footer(
             cursor_x = cursor_x.saturating_add(1);
         }
         let w = label.chars().count() as u16;
-        if modern && cursor_x.saturating_add(w) > area_right {
+        if cursor_x.saturating_add(w) > area_right {
+            if idx > 0 {
+                spans.pop();
+            }
             break;
         }
         if area.height > 0 && cursor_x < area_right {
@@ -2499,6 +2684,9 @@ fn render_footer(
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+    if let Some(telem) = telem {
+        draw_footer_telemetry(frame, area, &telem, style, regions);
+    }
 }
 
 /// The screen of a terminal as lines to draw, as many as fit.

@@ -125,6 +125,10 @@ impl ChatDock {
         self.show(DockPane::Shell);
     }
 
+    pub(crate) fn shell_visible(&self) -> bool {
+        self.regions.iter().any(|(p, _)| *p == DockPane::Shell)
+    }
+
     pub(crate) fn browse(
         &mut self,
         workspace: String,
