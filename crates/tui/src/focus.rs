@@ -307,7 +307,7 @@ impl InputRouter {
         }
     }
 
-    fn matches_prefix(&self, key: KeyEvent) -> bool {
+    pub fn matches_prefix(&self, key: KeyEvent) -> bool {
         if !key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }

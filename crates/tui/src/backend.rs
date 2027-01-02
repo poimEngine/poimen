@@ -1640,6 +1640,11 @@ fn refresh_attention_inbox(
     } else {
         None
     };
+    let mut threads = Vec::new();
+    for (&ws, dock) in chat_docks {
+        threads.extend(dock.thread_summaries(ws));
+    }
+    state.sidebar.chat_threads = threads;
     state
         .sidebar
         .prune_and_wake(&state.sessions, Instant::now());
@@ -2055,6 +2060,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
     let mut pane_drag: Option<Vec<bool>> = None;
+    let mut dock_drag: Option<Vec<bool>> = None;
 
     loop {
         if let Some(before) = pending_rpc_check.take()
@@ -2638,8 +2644,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.filter_input = router.filter_input.clone();
         {
             let before_count = state.attention.active_count();
+            let before_threads = state.sidebar.chat_threads.clone();
             refresh_attention_inbox(&mut state, &chat_docks);
-            if state.attention.active_count() != before_count {
+            if state.attention.active_count() != before_count
+                || state.sidebar.chat_threads != before_threads
+            {
                 needs_draw = true;
             }
         }
@@ -2980,7 +2989,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 continue;
             }
             let mut dock_accounts = false;
+            let is_prefix_key = matches!(
+                &event,
+                Event::Key(k) if k.kind != KeyEventKind::Release && router.matches_prefix(*k)
+            );
             if !matches!(event, Event::Resize(..))
+                && !is_prefix_key
                 && actions.is_none()
                 && !router.editing_label()
                 && patterns_studio.is_none()
@@ -2992,6 +3006,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 && router.leader_seq.is_empty()
                 && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
             {
+                if state.tui.mouse
+                    && let Event::Mouse(m) = event
+                {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            dock_drag = dock.border_at(m.column, m.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) if dock_drag.is_some() => {
+                            if let Some(path) = dock_drag.as_deref() {
+                                dock.drag_border(path, m.column, m.row);
+                                needs_draw = true;
+                                continue;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) if dock_drag.is_some() => {
+                            dock_drag = None;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 use crate::chat::DockEvent;
                 let was_chat = dock.focused();
                 let outcome = dock.event(&event, state.tui.mouse);
@@ -4342,12 +4377,37 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     None
                                 }
                                 Some(HitAction::FocusAgent(sid)) => {
+                                    if let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                                    {
+                                        dock.focus_shell();
+                                    }
                                     focus_session_anywhere(
                                         &mut state,
                                         &mut tab_layouts,
                                         sid,
                                         &mut tracker,
                                     );
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message = None;
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusThread(thread)) => {
+                                    let focused_existing = chat_docks
+                                        .get_mut(&state.active_workspace)
+                                        .is_some_and(|d| d.focus_thread(thread))
+                                        || chat_docks.values_mut().any(|d| d.focus_thread(thread));
+                                    if !focused_existing {
+                                        let ws = state
+                                            .sidebar
+                                            .chat_threads
+                                            .iter()
+                                            .find(|t| t.thread == thread)
+                                            .and_then(|t| t.workspace)
+                                            .or(state.active_workspace)
+                                            .map(|w| w.to_string());
+                                        want_chat = Some((ws, None, Some(thread)));
+                                    }
                                     router.focus = FocusMode::Pty;
                                     state.status_message = None;
                                     needs_draw = true;
@@ -5322,12 +5382,34 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     }
                                     TreeRow::Tab { .. } => {}
                                     TreeRow::Pane { session, .. } => {
+                                        if let Some(dock) =
+                                            chat_docks.get_mut(&state.active_workspace)
+                                        {
+                                            dock.focus_shell();
+                                        }
                                         focus_session_anywhere(
                                             &mut state,
                                             &mut tab_layouts,
                                             session,
                                             &mut tracker,
                                         );
+                                    }
+                                    TreeRow::Thread {
+                                        thread, workspace, ..
+                                    } => {
+                                        let focused_existing = chat_docks
+                                            .get_mut(&state.active_workspace)
+                                            .is_some_and(|d| d.focus_thread(thread))
+                                            || chat_docks
+                                                .values_mut()
+                                                .any(|d| d.focus_thread(thread));
+                                        if !focused_existing {
+                                            want_chat = Some((
+                                                workspace.map(|w| w.to_string()),
+                                                None,
+                                                Some(thread),
+                                            ));
+                                        }
                                     }
                                     row
                                     @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
@@ -5401,12 +5483,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     }
                                 }
                                 TreeRow::Pane { session, .. } => {
+                                    if let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                                    {
+                                        dock.focus_shell();
+                                    }
                                     focus_session_anywhere(
                                         &mut state,
                                         &mut tab_layouts,
                                         session,
                                         &mut tracker,
                                     );
+                                    router.focus = FocusMode::Pty;
+                                }
+                                TreeRow::Thread {
+                                    thread, workspace, ..
+                                } => {
+                                    let focused_existing = chat_docks
+                                        .get_mut(&state.active_workspace)
+                                        .is_some_and(|d| d.focus_thread(thread))
+                                        || chat_docks.values_mut().any(|d| d.focus_thread(thread));
+                                    if !focused_existing {
+                                        want_chat = Some((
+                                            workspace.map(|w| w.to_string()),
+                                            None,
+                                            Some(thread),
+                                        ));
+                                    }
                                     router.focus = FocusMode::Pty;
                                 }
                                 row @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
@@ -6224,13 +6326,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::ResizePane(axis, grow) => {
-                        if !state.panes.resize_focused(axis, grow) {
+                        let dock_resized = chat_docks
+                            .get_mut(&state.active_workspace)
+                            .filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            })
+                            .is_some_and(|d| d.resize_focused(axis, grow));
+                        if !dock_resized && !state.panes.resize_focused(axis, grow) {
                             state.status_message = Some(
                                 "no split on that side of this pane (Ctrl-b v / s splits)".into(),
                             );
                         }
                     }
-                    Action::EqualizePanes => state.panes.equalize(),
+                    Action::EqualizePanes => {
+                        state.panes.equalize();
+                        if let Some(dock) = chat_docks.get_mut(&state.active_workspace) {
+                            dock.equalize();
+                        }
+                    }
                     Action::OpenHelpOverlay => {
                         state.overlay_selected = 0;
                         state.overlay = if state.overlay == OverlayMode::Help {
@@ -6282,14 +6396,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::NextPane => {
-                        if let Some(next_id) = state.panes.focus_next_pane() {
+                        let dock_cycled = chat_docks
+                            .get_mut(&state.active_workspace)
+                            .filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            })
+                            .is_some_and(|d| d.next_pane());
+                        if dock_cycled {
+                            router.focus = FocusMode::Pty;
+                            state.status_message = None;
+                        } else if let Some(next_id) = state.panes.focus_next_pane() {
                             sync_selected_to_focused(&mut state);
                             router.focus = FocusMode::Pty;
                             state.status_message = Some(format!("focused {next_id}"));
                         }
                     }
                     Action::ToggleZoom => {
-                        let zoomed = state.panes.toggle_zoom();
+                        let zoomed = if let Some(dock) =
+                            chat_docks.get_mut(&state.active_workspace).filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            }) {
+                            dock.toggle_zoom()
+                        } else {
+                            state.panes.toggle_zoom()
+                        };
                         state.status_message = Some(if zoomed {
                             "zoomed pane".to_string()
                         } else {

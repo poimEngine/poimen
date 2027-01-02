@@ -600,6 +600,79 @@ impl Chat {
         }
     }
 
+    /// Lightweight summaries of all known/open `:chat` threads for `Workspaces` and `Agents` (#644).
+    pub(crate) fn thread_summaries(
+        &self,
+        workspace: Option<poimen_domain::topology::WorkspaceId>,
+        is_chat_focused: bool,
+    ) -> Vec<crate::workspace_tree::ChatThreadSummary> {
+        let mut by_id: BTreeMap<Uuid, crate::workspace_tree::ChatThreadSummary> = BTreeMap::new();
+        let ws = workspace.or_else(|| self.workspace.parse().ok());
+        if let Some(all) = &self.threads {
+            for info in all {
+                let pending = info.requests as usize;
+                let title = text::line(&info.title);
+                let title = if title.trim().is_empty() {
+                    format!("chat-{}", view::short(info.thread))
+                } else {
+                    title
+                };
+                by_id.insert(
+                    info.thread,
+                    crate::workspace_tree::ChatThreadSummary {
+                        thread: info.thread,
+                        workspace: info.workspace.parse().ok().or(ws),
+                        title,
+                        provider: info.vendor.clone(),
+                        activity: thread_activity(&info.phase, pending),
+                        pending_requests: pending,
+                        is_focused: false,
+                    },
+                );
+            }
+        }
+        if let Some(talk) = &self.talk {
+            let pending = talk
+                .requests
+                .iter()
+                .filter(|r| r.state == "pending")
+                .count();
+            let phase = talk
+                .info
+                .as_ref()
+                .map(|i| i.phase.as_str())
+                .unwrap_or("idle");
+            let title = talk
+                .info
+                .as_ref()
+                .map(|i| text::line(&i.title))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("chat-{}", view::short(talk.thread)));
+            let provider = talk
+                .info
+                .as_ref()
+                .and_then(|i| i.vendor.clone())
+                .or_else(|| talk.vendor.clone());
+            by_id.insert(
+                talk.thread,
+                crate::workspace_tree::ChatThreadSummary {
+                    thread: talk.thread,
+                    workspace: talk
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.workspace.parse().ok())
+                        .or(ws),
+                    title,
+                    provider,
+                    activity: thread_activity(phase, pending),
+                    pending_requests: pending,
+                    is_focused: is_chat_focused,
+                },
+            );
+        }
+        by_id.into_values().collect()
+    }
+
     /// Whether something changed.
     pub(crate) fn export_persisted(
         &self,
@@ -2337,6 +2410,22 @@ impl Item {
 
 #[cfg(test)]
 mod tests;
+
+fn thread_activity(phase: &str, pending_requests: usize) -> crate::activity::AgentActivity {
+    use crate::activity::AgentActivity;
+    if pending_requests > 0 {
+        return AgentActivity::Waiting;
+    }
+    match phase.to_ascii_lowercase().as_str() {
+        "waiting" | "blocked" | "needs_input" => AgentActivity::Waiting,
+        "working" | "running" | "streaming" | "thinking" => AgentActivity::Working,
+        "queued" | "pending" => AgentActivity::Queued,
+        "error" | "failed" => AgentActivity::Error,
+        "done" | "completed" => AgentActivity::Done,
+        "settled" => AgentActivity::Settled,
+        _ => AgentActivity::Ongoing,
+    }
+}
 
 fn same_account(a: Option<&ThreadAccount>, b: Option<&ThreadAccount>) -> bool {
     a.zip(b)

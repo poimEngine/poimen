@@ -337,3 +337,43 @@ fn panes_resize_by_keyboard_and_drag_within_limits() {
     panes.remove_session(s2);
     assert_eq!(width(&panes, s1), 30);
 }
+
+#[test]
+fn pane_layout_generalizes_over_pty_thread_and_secondary_targets() {
+    use poimen_protocol::v2::Uuid;
+    use poimen_tui::split::{PaneTarget, SecondaryTarget};
+    use ratatui::layout::Rect;
+
+    let s1 = SessionId::new(1);
+    let t1 = Uuid::now_v7();
+    let pty = PaneTarget::Pty(s1);
+    let chat = PaneTarget::Thread(t1);
+    let diff = PaneTarget::Secondary(SecondaryTarget::Changes);
+
+    let mut panes: PaneLayout<PaneTarget> = PaneLayout::single(pty);
+    assert!(panes.split_focused(SplitAxis::Vertical, chat));
+    assert!(panes.split_focused(SplitAxis::Horizontal, diff));
+    assert_eq!(panes.pane_count(), 3);
+    assert_eq!(panes.focused(), Some(diff));
+
+    let area = Rect::new(0, 0, 100, 40);
+    assert!(panes.resize_focused(SplitAxis::Vertical, true));
+    let rects = panes.visible_rects(area);
+    let pty_w = rects.iter().find(|(t, _)| *t == pty).unwrap().1.width;
+    let diff_w = rects.iter().find(|(t, _)| *t == diff).unwrap().1.width;
+    assert!(
+        diff_w > pty_w,
+        "chat/diff column should grow ({diff_w} > {pty_w})"
+    );
+
+    // Zoom collapses visible_rects to only the focused target; next_pane unzooms and cycles.
+    assert!(panes.toggle_zoom());
+    assert_eq!(panes.visible_rects(area), vec![(diff, area)]);
+    assert_eq!(panes.focus_next_pane(), Some(pty));
+    assert!(!panes.is_zoomed());
+    assert_eq!(panes.focus_next_pane(), Some(chat));
+
+    // Removing the chat target collapses its split cleanly and retains PTY + Secondary.
+    panes.remove_target(chat);
+    assert_eq!(panes.leaves(), vec![pty, diff]);
+}
