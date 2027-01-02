@@ -26,6 +26,7 @@ fn entry(i: u64) -> SessionInfo {
         }),
         seen_at_ms: None,
         drain: None,
+        activity: None,
     }
 }
 

@@ -40,6 +40,9 @@ pub(crate) struct Asked {
     pub title: Option<String>,
     pub description: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Changes not committed yet count too: a fan-out pick commits them
+    /// after the operator saw the draft.
+    pub pending: bool,
 }
 
 /// A repository on a provider. Built from an address without its credentials.
@@ -807,7 +810,7 @@ impl Call<'_> {
             .line(worktree, &["rev-list", "--count", &range])?
             .and_then(|n| n.parse::<u32>().ok())
             .ok_or("git_failed")?;
-        if total == 0 {
+        if total == 0 && !asked.pending {
             return Err("nothing_to_publish");
         }
         let count = format!("--max-count={MAX_PULL_COMMITS}");
@@ -867,6 +870,9 @@ impl Call<'_> {
         let changes = self
             .output(git(worktree).args(["status", "--porcelain", "-z"]), 1)?
             .ok_or("git_failed")?;
+        if total == 0 && changes.0.is_empty() {
+            return Err("nothing_to_publish");
+        }
         let mut draft = PullDraft {
             worktree: id,
             version: String::new(),

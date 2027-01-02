@@ -353,6 +353,9 @@ pub struct HolderStatus {
     /// Reported process-tree cleanup capability for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_capability: Option<HolderCleanupCapability>,
+    /// Canonical background session activity evaluated by the holder (`00 §3`, #642).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::SessionActivity>,
 }
 
 fn is_default_color(c: &ScreenColor) -> bool {

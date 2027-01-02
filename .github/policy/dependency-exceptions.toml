@@ -1,0 +1,24 @@
+# One entry per exception in deny.toml: who answers for it and until when.
+# `python3 -B .github/policy/dependency_exceptions.py` fails on a missing, incomplete or expired entry.
+# Renew by changing `expires` in a reviewed PR, or remove the exception together with its entry.
+
+[[exception]]
+crate = "async_io_stream@0.3.3"
+license = "Unlicense"
+reason = "Transitive WebAssembly dependency of the iroh browser transport."
+owner = "Rivaldito"
+expires = 2027-06-30
+
+[[exception]]
+crate = "pharos@0.5.3"
+license = "Unlicense"
+reason = "Transitive WebAssembly dependency of the iroh browser transport."
+owner = "Rivaldito"
+expires = 2027-06-30
+
+[[exception]]
+crate = "ws_stream_wasm@0.7.5"
+license = "Unlicense"
+reason = "Transitive WebAssembly dependency of the iroh browser transport."
+owner = "Rivaldito"
+expires = 2027-06-30

@@ -93,6 +93,9 @@ fn wake_subscribers(
     sender: &str,
     payload: &str,
 ) -> Vec<String> {
+    if run_uid.is_some() {
+        let _ = shared.flow_wake.try_send(());
+    }
     let ws_str = workspace.to_string();
     let targets = {
         let store = lock(&shared.store);

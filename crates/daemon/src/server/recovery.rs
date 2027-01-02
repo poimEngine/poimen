@@ -16,6 +16,7 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
     thread::Builder::new().spawn(move || {
         let mut queue = Queue::default();
         let mut review = Instant::now();
+        let mut collect_topics = Instant::now();
         loop {
             thread::sleep(Duration::from_millis(250));
             let Some(shared) = weak.upgrade() else { break };
@@ -38,6 +39,15 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
             }
             // A natural exit must release its reservation even without List
             // calls. A live holder requires no status RPC for this sweep.
+            if Instant::now() >= collect_topics {
+                let collected =
+                    lock(&shared.store).collect_expired_run_messages(super::topics::now_ms());
+                collect_topics = Instant::now()
+                    + Duration::from_secs(if matches!(collected, Ok(128)) { 1 } else { 30 });
+                if let Err(e) = collected {
+                    eprintln!("collect expired run messages: {e}");
+                }
+            }
             if check_liveness {
                 let _ = super::event_runs::reconcile(&shared);
                 review = Instant::now() + Duration::from_secs(2);

@@ -1061,6 +1061,85 @@ poimen worktree cleanup /ruta/al/worktree
 
 Ningún script del repositorio se ejecuta sin autorización previa del operador; cualquier edición en `.poimen/config.toml` o en el archivo de script referenciado cambia su huella SHA-256 e invalida la autorización. Durante `poimen spawn`, si `[worktree.setup]` falla o no está autorizado, el agente no arranca y el worktree permanece disponible para inspección.
 
+### Enviar una tarea a varios agentes (`poimen fanout`, #628)
+
+Un fan-out envía la misma tarea a entre 2 y 8 agentes a la vez. Cada intento es un hilo normal, en su propio worktree y desde la misma revisión. Tú comparas los resultados, publicas el mejor como pull request y descartas el resto.
+
+```bash
+cd ~/src/mi-repo   # el repositorio de esta carpeta es la base
+poimen fanout start W \
+  --attempt claude --attempt codex:trabajo --attempt claude@reviewer \
+  --checks 'cargo test' --mode edit -- "añade reintentos a fetch"
+poimen fanout list [W]          # los fan-outs, con su comparación
+poimen fanout show ID
+poimen fanout cancel ID         # detiene los intentos en marcha
+poimen fanout pick ID N [--title T] [--description-file F] [--draft] [--confirm TOKEN]
+poimen fanout discard ID [N...] [--confirm TOKEN]
+```
+
+`W` es el workspace (`poimen workspace list`). La tarea admite hasta 64 KiB. Cada intento se escribe `VENDOR[:CUENTA][@ROL]`. `--mode` (`deny`, `ask`, `edit` o `full`) vale para todos los intentos y no supera el techo del rol. Todos los comandos aceptan `--json`.
+
+**La base** debe estar en una rama, con al menos un commit y sin cambios. Los archivos sin seguimiento cuentan como cambios; los ignorados no.
+
+**Cada intento** trabaja en `<carpeta del repo>/../_worktrees/poimen-fanout-<8 hex>-<n>`, en la rama `poimen/fanout-<8 hex>-<n>`. Los 8 hex son los últimos del id del fan-out. Puedes abrir el hilo en `:chat` y seguir la conversación; la comparación vuelve a seguirlo.
+
+**La comparación** muestra estado, archivos, líneas `+/-` (incluyen los archivos nuevos sin seguimiento), checks, tiempo y coste. El coste es `-` si el proveedor no lo informa. `--checks` se ejecuta con `sh -c` en cada intento terminado, de uno en uno y con un máximo de 10 minutos.
+
+#### En la TUI (`:fanout`)
+
+`:fanout` (alias `compare` y `race`) abre la lista de fan-outs del workspace. `N` abre el formulario de uno nuevo. Usa como base la carpeta del panel de terminal enfocado.
+
+| Dónde | Tecla | Acción |
+|---|---|---|
+| Lista | `j`/`k`, `Enter` | Elegir y comparar |
+| Comparación | `j`/`k` | Elegir intento |
+| Comparación | `Enter` | Abrir el hilo en `:chat` |
+| Comparación | `d` | Ver en Git Changes los cambios sin commit del intento |
+| Comparación | `p`, después `y` | Revisar el borrador y publicar el PR |
+| Comparación | `x`, después `y` | Descartar el intento elegido |
+| Comparación | `X`, después `y` | Descartar todos los no elegidos |
+| Comparación | `c`, `r` | Cancelar los intentos, refrescar |
+| Lista y comparación | `N`, `?` | Nuevo fan-out, ayuda |
+| Vista previa | `n`/`Esc` | Cancelar sin hacer nada |
+| Formulario | `Tab`, `Ctrl+S`, `Esc` | Siguiente campo, empezar, volver |
+| Formulario, en un intento | `←`/`→`, `a`, `o`, `+`, `-` | Agente, cuenta, rol, añadir, quitar |
+
+`Esc` en la comparación vuelve a la lista. `Ctrl+\` cierra la vista.
+
+#### Publicar el ganador (`pick`)
+
+Solo puedes elegir cuando no queda ningún intento en marcha. Si alguno tarda demasiado, ejecuta antes `poimen fanout cancel ID`: un fan-out cancelado se puede elegir.
+
+En un fan-out `done` todos los checks ya terminaron. Uno `cancelled` se puede elegir o descartar aunque un check siga en marcha: la tabla del PR muestra entonces `-` en checks. Si ese check termina entre la vista previa y la confirmación de `pick`, la descripción y el token cambian y la respuesta es `conflict`: vuelve a pedir la vista previa.
+
+1. La vista previa muestra el borrador del PR. El título es la primera línea de la tarea. La descripción lleva la tarea y la tabla comparativa.
+2. Al confirmar, Poimen hace commit del trabajo pendiente en la rama del intento. Se ejecutan los hooks y la firma del repositorio. Si un hook cambia los archivos, responde `conflict` y no publica nada; el commit del hook queda en la rama.
+3. Publica con las mismas reglas que `poimen pr create`: necesita GitHub y `gh` con sesión, y no fuerza el push.
+
+La CLI pide confirmación. Sin terminal, o con `--json`, muestra un token y no hace nada: repite el comando con las mismas opciones y `--confirm TOKEN`. El token vale solo para ese intento, ese árbol, ese título y descripción, esa rama y repositorio, y con o sin `--draft`: si cambias algo, la respuesta es `conflict`. Si publicar tarda más que una petición, la CLI espera hasta 10 minutos. Repetir el mismo comando encuentra el mismo PR. Solo puede haber un `pick` a la vez por fan-out. Mientras sigue una publicación, aunque su petición ya terminara, elegir otro intento o descartar responde `conflict`; repite el mismo `pick` para registrar el PR.
+
+#### Descartar (`discard`)
+
+La vista previa lista el worktree y la rama de cada intento, y avisa si el worktree ya falta, tiene cambios sin commit o tiene commits sin fusionar. Al confirmar se borra exactamente eso, también el trabajo sin commit. Sin números, descarta todos salvo el ganador. La rama del ganador no se borra nunca, porque respalda el PR. Un fan-out elegido sigue como `picked` aunque descartes todos sus intentos. Los hilos quedan en el historial. No se puede descartar con intentos en marcha. La confirmación funciona como en `pick`.
+
+#### Límites y errores
+
+Un panel de agente no puede usar fan-outs, y un cliente remoto tampoco. La TUI se refresca cada 2 s.
+
+| Código | Qué hacer |
+|---|---|
+| `fanout_attempts` | Usa entre 2 y 8 intentos |
+| `fanout_base_dirty`, `fanout_base_unborn`, `fanout_base_detached` | Limpia la base, haz un primer commit o cambia a una rama |
+| `unknown_vendor`, `not_structured` | El vendor no existe, está desactivado o no tiene adaptador ACP |
+| `worktree_failed` | Git no pudo crear el worktree de ese intento; los demás siguen |
+| `conflict` | Hay intentos en marcha u otra operación, o algo cambió: revisa de nuevo la vista previa |
+| `publish_failed` y los códigos de `poimen pr` | No se publicó; el mensaje dice por qué |
+| `forbidden`, `unsupported_capability` | Ejecútalo como operador, desde una terminal fuera de Poimen |
+| `not_found` | No existe ese fan-out o intento |
+| `not_a_repository` | La carpeta de la base no está en un repositorio Git |
+| `worktree_missing` | El worktree del intento ya no existe; ese intento falla y no se puede elegir |
+| `git_failed` | Git falló al hacer commit o al borrar un worktree o una rama; el mensaje trae su salida |
+
 ---
 
 ## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
@@ -1389,3 +1468,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-30 | Issue #551 (bus de tópicos para agentes) | `poimen topic list\|create\|publish\|subscribe\|tail\|replay\|groups` y herramientas MCP `poimen_topic_*` con aislamiento por `run_uid`, tope `max_messages`, round-robin persistente, grupos con `lease_generation` y aviso a suscriptores en reposo (en terminal para agentes sin MCP). `poimen-events` documenta el bus completo. Ver [Coordinación](coordinacion.md). |
 | 2026-12-30 | Issue #552 (Flow v2: persona, réplicas, tópicos y validación por campo) | Amplía el formato de flujo con `version = 2` (`kind`, `topics`, `summary`/`when_to_use`/`example`, `persona` hasta 16 KiB tratada como dato, `replicas` 1..=32 con grupo de consumo, `start`, `vendor`/`model` dentro de los límites del rol, `publishes`/`consumes`), validación multi-diagnóstico con gravedad y ruta de campo, resolución unificada `proyecto > usuario > incluido` entre CLI, TUI, `plan` y `start`, y `poimen pattern new\|duplicate\|validate\|delete` con ámbito explícito `--project`/`--user`. Ver [Flujos de agentes](../formats/flow.md). |
 | 2026-12-30 | Issue #553 (10 patrones reales en Flow v2 y herramienta `run_checks`) | Sustituye las plantillas Shepherd por 10 patrones reales Flow v2 (`orchestrator-worker`, `hierarchical`, `blackboard`, `market`, `reflection-loop`, `tdd`, `agentcoder`, `mutation-testing`, `planner-workers-reviewer`, `self-debug`) con persona por agente, guía y `max_messages` acotado, conservando las 10 plantillas DAG v1 con nombres honestos (`blackboard-dag`, `mutation-testing-dag`). Añade `poimen run-checks` y `poimen_run_checks` (MCP) sobre `poimen validate` con `PASSED`/`FAILED` por código de salida, salida recortada y timeout. Ver [Catálogos](catalogos.md) y [Coordinación](coordinacion.md). |
+| 2027-01-02 | Issue #628 (fan-out) | `poimen fanout` y `:fanout` envían una tarea a entre 2 y 8 agentes en worktrees separados, comparan los resultados, publican el ganador como pull request y descartan el resto. El token de `pick` se liga al intento, el texto, la rama y `--draft`; una publicación en curso bloquea otro `pick` y `discard`. Ver [Enviar una tarea a varios agentes](#enviar-una-tarea-a-varios-agentes-poimen-fanout-628). |

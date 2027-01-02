@@ -11,30 +11,30 @@ use ratatui::widgets::{Clear, Paragraph};
 /// Rows of the message on the screen, at most.
 const COMPOSER: usize = 6;
 const HELP: &[&str] = &[
-    "Conversations",
-    "  j k           move            Enter   open",
-    "  n             new one         Esc     close",
-    "Reading",
-    "  i             write a message",
-    "  a             see what the agent asks, and answer",
-    "  j k PgUp PgDn move            g G     start and end",
-    "  Enter         unfold or fold a tool, its result or a thought",
-    "  Q             the messages that wait: change, remove, go on",
-    "  M             what the agent can do without asking",
-    "  U             tokens, context and spend, as the provider reports them",
-    "  L             a usage limit: go on by itself, or with another provider",
-    "  d             what the turn of the cursor changed: r R restore, u undo",
-    "  f             fork: a new conversation from the turn of the cursor",
-    "  Esc           back to the conversations; the agent goes on",
-    "Writing",
-    "  Enter         send            Alt-Enter or Ctrl-J   new line",
-    "  Ctrl-U        clear           Esc     read, and keep the message",
-    "  Ctrl-T        a correction for the turn that is going on",
-    "Always",
-    "  Ctrl-C        stop the agent's turn",
-    "  Ctrl-\\        leave to the navigation",
+    "Conversations    j/k move   Enter open   n new   Esc close",
+    "  F6            focus the next chat or shell",
+    "  F7 / F8       detach the focused pane / reopen the last detached pane",
+    "  F9            accounts: t opens threads, x reviews a context transfer",
     "",
-    "The same conversations from a terminal: poimen thread --help",
+    "Reading          F1 or : search thread actions",
+    "  Tab            switch Terminal / Chat",
+    "  /              find a turn and jump to it",
+    "  i              write a message        Ctrl-O   attach or complete @file",
+    "  a              review a request       y copy   R quote and reply",
+    "  j/k PgUp PgDn  move                   g/G      start/end",
+    "  Enter          fold or unfold a tool, result or thought",
+    "  Q              manage the queue       M        permissions",
+    "  U              usage and cost         L        usage limit",
+    "  d              changes, restore or undo at this turn",
+    "  f              fork from this turn    r        rename thread",
+    "  X              close the agent        Esc      back to list",
+    "",
+    "Writing          Enter send or review   Esc      keep draft",
+    "  Alt-Enter      new line               Ctrl-U   clear text",
+    "  Ctrl-T         correct a running turn without attachments",
+    "",
+    "Ctrl-C stops the turn outside pickers. Ctrl-\\ returns to navigation.",
+    "Press any key to go back.",
 ];
 
 /// The name of a mode and what it allows.
@@ -72,7 +72,7 @@ fn state(info: &ThreadInfo) -> &str {
 }
 
 /// The rows of an item.
-pub(super) fn item(item: &Item, columns: usize) -> Vec<String> {
+pub(super) fn item(item: &Item, columns: usize, presentation: Presentation) -> Vec<String> {
     use ItemKind::*;
     let ending = match item.ending {
         None => " ...",
@@ -121,15 +121,25 @@ pub(super) fn item(item: &Item, columns: usize) -> Vec<String> {
         out.extend(inside.into_iter().map(|r| format!("    {}", &text[r])));
         return out;
     }
-    let mut out = vec![format!("{label}{ending}")];
-    let inside = rows(text, columns.max(1)).into_iter();
-    out.extend(inside.map(|r| text[r].to_owned()));
+    let (heading, indent) = match presentation {
+        Presentation::Terminal => (format!("{label}{ending}"), ""),
+        Presentation::Chat => (format!("  {label}{ending}  ----------------"), "  | "),
+    };
+    let mut out = vec![heading];
+    let inside = rows(text, columns.saturating_sub(indent.len()).max(1)).into_iter();
+    out.extend(inside.map(|r| format!("{indent}{}", &text[r])));
     out.push(String::new());
     out
 }
 
-pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: Color) {
-    let area = frame.area();
+pub(crate) fn draw(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chat: &mut Chat,
+    ascii: bool,
+    accent: Color,
+    focused: bool,
+) {
     frame.render_widget(Clear, area);
     if area.width < 20 || area.height < 6 {
         frame.render_widget(Paragraph::new("Too small"), area);
@@ -150,12 +160,17 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
     frame.render_widget(Paragraph::new(padded(header(chat))), row(0));
     let hint = match (&chat.offline, chat.note.is_empty()) {
         (Some(_), _) => " The daemon does not answer. Trying again".into(),
+        (None, _) if chat.help => " Press any key to return".into(),
         (None, false) => format!(" {}", line(&chat.note)),
         (None, true) => hint(chat),
     };
     frame.render_widget(Paragraph::new(padded(hint)), row(area.height - 1));
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
     chat.size = (columns, body.height as usize);
+    if let Some(review) = &chat.transfer {
+        transfer_view(frame, body, review, focused);
+        return;
+    }
     if chat.help {
         let help = HELP.iter().map(|l| Line::from(*l));
         frame.render_widget(Paragraph::new(help.collect::<Vec<_>>()), body);
@@ -165,6 +180,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
         frame.render_widget(Paragraph::new(list(chat, body)), body);
         return;
     };
+    let files = chat.files.get(&talk.thread).map_or(&[][..], Vec::as_slice);
+    if let Some(panel) = &mut talk.panel {
+        panel.render(frame, body, files, talk.info.as_ref(), strong);
+        return;
+    }
     match talk.mode {
         Mode::Vendor(at) => {
             let mut lines = vec![Line::from("Who answers? It stays with the conversation.")];
@@ -319,7 +339,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
                 (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => draft.clone(),
                 (None, None) => chat.drafts.entry(talk.thread).or_default().clone(),
             };
-            conversation(frame, talk, &draft, body, ascii, strong);
+            let composer = Composer {
+                draft: &draft,
+                files,
+                sending: chat.sending.get(&talk.thread),
+            };
+            conversation(frame, talk, composer, body, ascii, strong, focused);
         }
     }
 }
@@ -333,10 +358,33 @@ fn pick(text: String, selected: bool) -> Line<'static> {
 }
 
 fn header(chat: &Chat) -> String {
+    if let Some(review) = &chat.transfer {
+        return format!(
+            " Transfer to {} on {}",
+            line(&review.account.id),
+            line(&chat.host)
+        );
+    }
     let Some(talk) = &chat.talk else {
-        return format!(" Chat {}", chat.workspace);
+        return match &chat.account {
+            Some(account) => format!(" Threads for {} on {}", line(&account.id), line(&chat.host)),
+            None => format!(" Chat {} on {}", chat.workspace, line(&chat.host)),
+        };
     };
-    let mut out = format!(" Chat {}", chat.workspace);
+    let segment = match talk.presentation {
+        Presentation::Terminal => "[Terminal]  Chat ",
+        Presentation::Chat => " Terminal  [Chat]",
+    };
+    let switch = if talk.panel.is_none()
+        && matches!(talk.mode, Mode::Read | Mode::Write)
+        && talk.editing.is_none()
+        && talk.handoff.is_none()
+    {
+        " Tab"
+    } else {
+        ""
+    };
+    let mut out = format!(" {segment}{switch} | {}", line(&chat.workspace));
     let Some(info) = &talk.info else {
         return out + " | loading";
     };
@@ -353,6 +401,15 @@ fn header(chat: &Chat) -> String {
             out += &format!("@{}", line(a.alias.as_deref().unwrap_or("unlinked")));
         }
     }
+    if let Some(Ok(native)) = &talk.native {
+        use poimen_protocol::v2::native::Billing;
+        out += match native.billing {
+            Billing::Subscription => " (subscription)",
+            Billing::ApiKey => " (API key)",
+            Billing::Cloud => " (cloud)",
+            Billing::Unknown => " (unknown billing)",
+        };
+    }
     let allowed = talk.access.as_ref().map(allowed).unwrap_or_default();
     if !allowed.is_empty() {
         out += &format!(" | {allowed}");
@@ -364,7 +421,7 @@ fn header(chat: &Chat) -> String {
         let paused = if info.paused { ", paused" } else { "" };
         out += &format!(" | queue {}{paused}", info.queued);
     }
-    out + &format!(" | {}", title(info))
+    out + &format!(" | {} | {}", title(info), line(&chat.host))
 }
 
 fn title(info: &ThreadInfo) -> String {
@@ -375,15 +432,21 @@ fn title(info: &ThreadInfo) -> String {
 }
 
 /// The end of a UID, because UIDs from the same moment start alike.
-fn short(id: Uuid) -> String {
+pub(super) fn short(id: Uuid) -> String {
     let id = id.to_string();
     id[id.len() - 8..].into()
 }
 
 fn hint(chat: &Chat) -> String {
+    if chat.transfer.is_some() {
+        return " Ctrl-S accept summary | Esc cancel".into();
+    }
     let Some(talk) = &chat.talk else {
         return " j/k move | Enter open | n new | ? help | Esc close".into();
     };
+    if let Some(panel) = &talk.panel {
+        return panel.hint().into();
+    }
     let info = talk.info.as_ref();
     let working = info.is_some_and(|i| i.phase != "idle");
     let corrects = info.is_some_and(|i| i.steering);
@@ -394,18 +457,29 @@ fn hint(chat: &Chat) -> String {
         Mode::Read if talk.limit().is_some() => {
             "Stopped by a usage limit: L limit | i write | d diff | ? help | Esc back"
         }
-        Mode::Read => "i write | j/k move | d diff | U usage | Ctrl-C stop | ? help | Esc back",
+        Mode::Read if talk.source.is_some() => "B open source thread | i write | ? help | Esc back",
+        Mode::Read => "F1 actions | / turns | i write | a answer | d diff | ? help | Esc back",
         Mode::Write if talk.handoff.is_some() => {
             "Changing what the other provider gets: Esc review it | Enter new line"
         }
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
         }
-        Mode::Write if working && corrects => {
-            "Enter queue | Ctrl-T correct now | Alt-Enter new line | Ctrl-C stop | Esc read"
+        Mode::Write
+            if chat
+                .files
+                .get(&talk.thread)
+                .is_some_and(|files| !files.is_empty()) =>
+        {
+            "Enter review files | Ctrl-O manage | Alt-Enter new line | Esc read"
         }
-        Mode::Write if working => "Enter queue | Alt-Enter new line | Ctrl-C stop | Esc read",
-        Mode::Write => "Enter send | Alt-Enter new line | Ctrl-C stop | Esc read",
+        Mode::Write if working && corrects => {
+            "Enter queue | F1 actions | Ctrl-T correct now | Ctrl-C stop | Esc read"
+        }
+        Mode::Write if working => {
+            "Enter queue | F1 actions | Ctrl-O attach | Ctrl-C stop | Esc read"
+        }
+        Mode::Write => "Enter send | F1 actions | Ctrl-O attach | Alt-Enter new line | Esc read",
         Mode::Queue {
             remove: Some(_), ..
         } => "Remove this message for good? y yes | n no",
@@ -445,7 +519,7 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let Some(all) = &chat.threads else {
         return vec![Line::from("Loading")];
     };
-    if chat.vendors.is_empty() {
+    if chat.vendors.is_empty() && all.is_empty() {
         let width = body.width as usize;
         return SETUP.iter().map(|l| Line::from(fit(l, width))).collect();
     }
@@ -473,24 +547,38 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
         let start = format!("{} {state:<11} ", if selected { ">" } else { " " });
         let room = (body.width as usize).saturating_sub(start.len() + width(&vendor) + 2);
         let title = fit(&title(info), room);
-        let gap = " ".repeat(room - width(&title) + 1);
+        let gap = " ".repeat(room.saturating_sub(width(&title)) + 1);
         pick(format!("{start}{title}{gap}{vendor}"), selected)
     });
     lines.collect()
 }
 
+struct Composer<'a> {
+    draft: &'a Draft,
+    files: &'a [Attachment],
+    sending: Option<&'a String>,
+}
+
 fn conversation(
     frame: &mut Frame<'_>,
     talk: &mut Talk,
-    draft: &Draft,
+    composer: Composer<'_>,
     body: Rect,
     ascii: bool,
     strong: Style,
+    focused: bool,
 ) {
     let columns = body.width as usize;
+    let Composer {
+        draft,
+        files,
+        sending,
+    } = composer;
     let writing = talk.mode == Mode::Write;
-    let written = rows(&draft.text, columns);
-    let (cursor, column) = draft.place(columns);
+    let prompt = talk.prompt();
+    let inner = columns.saturating_sub(prompt.len()).max(1);
+    let written = rows(&draft.text, inner);
+    let (cursor, column) = draft.place(inner);
     let tall = match (writing, draft.text.is_empty()) {
         (false, true) => 0,
         _ => written.len().min(COMPOSER),
@@ -522,7 +610,15 @@ fn conversation(
         let text = format!("No message can be sent ({}) | {key} to see why", line(why));
         notes.push(Line::from(fit(&text, columns)).style(strong));
     }
-    if let Some(text) = &talk.sending {
+    if !files.is_empty() && talk.editing.is_none() && talk.handoff.is_none() {
+        let msg = format!(
+            "{} attached | Ctrl-O manage | Enter review | {}",
+            files.len(),
+            files[0].name
+        );
+        notes.push(Line::from(fit(&msg, columns)).style(strong));
+    }
+    if let Some(text) = sending {
         notes.push(Line::from(fit(
             &format!("Sending: {}", line(text)),
             columns,
@@ -548,11 +644,18 @@ fn conversation(
     let first = (cursor + 1).saturating_sub(tall);
     let shown = written.into_iter().skip(first).take(tall);
     let shown: Vec<_> = shown
-        .map(|r| Line::from(draft.text[r].to_owned()))
+        .map(|r| {
+            let prefix = if r.start == 0 {
+                prompt
+            } else {
+                &" ".repeat(prompt.len())
+            };
+            Line::from(format!("{prefix}{}", &draft.text[r]))
+        })
         .collect();
     frame.render_widget(Paragraph::new(shown), part(at + 1, tall));
-    if writing {
-        let x = column.min(columns - 1) as u16;
+    if writing && focused {
+        let x = (column + prompt.len()).min(columns - 1) as u16;
         let y = part(at + 1 + cursor - first, 1).y;
         frame.set_cursor_position(Position::new(body.x + x, y));
     }
@@ -1020,4 +1123,42 @@ pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
     out.push(String::new());
     out.push("Quota windows and resets: Poimen does not read them yet.".into());
     out
+}
+
+fn transfer_view(frame: &mut Frame<'_>, body: Rect, review: &super::Transfer, focused: bool) {
+    let width = usize::from(body.width);
+    let title = format!(
+        "From {}. Write the context to carry over. Ctrl-S creates the linked thread; Enter there sends.",
+        review.source.thread
+    );
+    let title_rows = rows(&title, width);
+    let n = title_rows.len().min(usize::from(body.height) / 2);
+    let lines = title_rows
+        .into_iter()
+        .take(n)
+        .map(|r| Line::from(&title[r]))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), body);
+    let editor = Rect::new(
+        body.x,
+        body.y + n as u16,
+        body.width,
+        body.height - n as u16,
+    );
+    let draft = &review.summary;
+    let (row, column) = draft.place(width);
+    let top = (row + 1).saturating_sub(usize::from(editor.height));
+    let lines = rows(&draft.text, width)
+        .into_iter()
+        .skip(top)
+        .take(usize::from(editor.height))
+        .map(|r| Line::from(&draft.text[r]))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), editor);
+    if focused {
+        frame.set_cursor_position((
+            editor.x + column.min(width - 1) as u16,
+            editor.y + (row - top) as u16,
+        ));
+    }
 }

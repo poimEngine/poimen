@@ -3,6 +3,9 @@
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
 pub use poimen_protocol::v2::context;
+pub use poimen_protocol::v2::history;
+pub use poimen_protocol::v2::native;
+pub use poimen_protocol::v2::quota;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
@@ -116,6 +119,97 @@ impl ControlClient {
         Ok(uid)
     }
 
+    pub fn native_accounts_until(
+        &mut self,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<Vec<native::NativeAccount>, ControlError> {
+        let Reply::NativeAccounts { accounts } =
+            self.call_until(Operation::NativeAccounts { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(accounts)
+    }
+
+    pub fn native_models_until(
+        &mut self,
+        account: String,
+        deadline: Instant,
+    ) -> Result<Vec<String>, ControlError> {
+        let Reply::NativeModels { models, .. } =
+            self.call_until(Operation::NativeModels { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(models)
+    }
+
+    /// Query plan quota percentages, windows and resets for registered accounts (#475).
+    pub fn account_quota_until(
+        &mut self,
+        provider: Option<String>,
+        account: Option<String>,
+        refresh: bool,
+        deadline: Instant,
+    ) -> Result<Vec<quota::AccountQuotaReport>, ControlError> {
+        let Reply::AccountQuota { accounts } = self.call_until(
+            Operation::AccountQuota {
+                provider,
+                account,
+                refresh,
+            },
+            deadline,
+        )?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(accounts)
+    }
+
+    /// Query historical account quota samples and local Poimen activity (#476).
+    #[allow(clippy::too_many_arguments)]
+    pub fn account_usage_history_until(
+        &mut self,
+        provider: Option<String>,
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        tz_offset_mins: i32,
+        as_of_ms: Option<i64>,
+        deadline: Instant,
+    ) -> Result<history::AccountUsageHistoryReport, ControlError> {
+        let Reply::AccountUsageHistory { history } = self.call_until(
+            Operation::AccountUsageHistory {
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+            },
+            deadline,
+        )?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(*history)
+    }
+
+    /// Delete locally persisted quota samples for one account (or all when `None`) (#476).
+    pub fn clear_quota_history_until(
+        &mut self,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<u64, ControlError> {
+        let Reply::AccountQuotaHistoryCleared { deleted } =
+            self.call_until(Operation::AccountQuotaHistoryClear { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(deleted)
+    }
+
     /// Keep a single absolute deadline across handshake, pages and retries.
     /// After a partial frame or transport timeout, reconnect before reuse.
     pub fn call_until(
@@ -189,6 +283,9 @@ impl ControlClient {
 
 fn matches_request(op: &Operation, reply: &Reply) -> bool {
     match (op, reply) {
+        (Operation::FlowLibrary { command, .. }, Reply::FlowLibrary { result }) => {
+            crate::library::matches(command, result)
+        }
         (
             Operation::ClientManage { workspace, command },
             Reply::Clients {
@@ -332,6 +429,34 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::PullPublishCancel { request_id, .. },
             Reply::PullPublication { publication },
         ) => *request_id == publication.request_id,
+        (Operation::FanoutStart { request_id, .. }, Reply::Fanout { fanout }) => {
+            *request_id == fanout.fanout
+        }
+        (
+            Operation::FanoutGet { fanout }
+            | Operation::FanoutCancel { fanout }
+            | Operation::FanoutDiscard {
+                fanout,
+                confirm: Some(_),
+                ..
+            },
+            Reply::Fanout { fanout: info },
+        ) => *fanout == info.fanout,
+        (Operation::FanoutList { workspace }, Reply::Fanouts { fanouts }) => workspace
+            .as_ref()
+            .is_none_or(|w| fanouts.iter().all(|f| f.workspace == *w)),
+        (Operation::FanoutPick { confirm: None, .. }, Reply::FanoutPickPreview { .. })
+        | (Operation::FanoutDiscard { confirm: None, .. }, Reply::FanoutDiscardPreview { .. }) => {
+            true
+        }
+        (
+            Operation::FanoutPick {
+                fanout,
+                confirm: Some(_),
+                ..
+            },
+            Reply::FanoutPicked { fanout: info, .. },
+        ) => *fanout == info.fanout,
         (Operation::ThreadCreate { request_id, .. }, Reply::Thread { thread }) => {
             *request_id == thread.thread
         }
@@ -507,6 +632,20 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         }
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
+        }
+        (Operation::NativeAccounts { account }, Reply::NativeAccounts { accounts }) => accounts
+            .iter()
+            .all(|a| account.as_ref().is_none_or(|s| s == &a.id || s == &a.alias)),
+        (
+            Operation::NativeModels { account },
+            Reply::NativeModels {
+                account: returned, ..
+            },
+        ) => account == returned,
+        (Operation::AccountQuota { .. }, Reply::AccountQuota { .. }) => true,
+        (Operation::AccountUsageHistory { .. }, Reply::AccountUsageHistory { .. }) => true,
+        (Operation::AccountQuotaHistoryClear { .. }, Reply::AccountQuotaHistoryCleared { .. }) => {
+            true
         }
         _ => false,
     }
