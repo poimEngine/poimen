@@ -1766,6 +1766,9 @@ impl Tui {
     fn see(&mut self, text: &str) {
         wait_screen_contains(&self.output, &mut self.screen, text);
     }
+    fn see_gone(&mut self, text: &str) {
+        support::wait_screen_without(&self.output, &mut self.screen, text);
+    }
 }
 
 #[test]
