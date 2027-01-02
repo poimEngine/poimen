@@ -111,7 +111,7 @@ fn stage(
             compiled,
         } if compiled.launch.is_some() => {
             let plan = compiled.plan();
-            serde_json::to_value((
+            let mut key = serde_json::to_value((
                 "pattern-v1",
                 origin,
                 workspace,
@@ -121,7 +121,11 @@ fn stage(
                 &plan.goal,
                 &compiled.launch,
                 notify.map(MachineId::as_str),
-            ))?
+            ))?;
+            if let (Some(seq), Some(rev)) = (key.as_array_mut(), compiled.source_revision()) {
+                seq.push(serde_json::to_value(rev)?);
+            }
+            key
         }
         // A consultation from a bound pane is conditional on the current
         // version read by the daemon. Replaying a lost reply uses its receipt.
@@ -189,6 +193,12 @@ fn stage(
                 )?;
             }
             let (plan, frozen) = compiled.into_parts();
+            if let Some(revision) = frozen.source_revision {
+                tx.execute(
+                    "INSERT INTO flow_pins(owner,revision) VALUES(?,?)",
+                    params![plan.run_uid.to_string(), revision.to_string()],
+                )?;
+            }
             (
                 super::lifecycle::apply(
                     tx,

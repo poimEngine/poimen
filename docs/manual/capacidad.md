@@ -65,3 +65,28 @@ El origen conserva hasta 256 solicitudes pendientes en su base privada. La prior
 | `finished` | Se verificó el resultado y se confirmó su recepción. |
 
 La respuesta conserva las últimas doce transiciones, la decisión y el identificador del resultado. No se envía un nuevo permiso de inicio tras perder un acuse. Un intento incierto sigue en reconciliación hasta obtener evidencia del destino.
+
+## Validar la delegación con tres equipos (#493)
+
+**Ensayo simulado (CI).** `crates/cli/tests/capacity/three_hosts.rs` levanta cuatro daemons en loopback: A (origen, presupuesto de 64 MiB y presión 80/70), B (cuota de 1024 MiB y una sesión), C (cuota de 3072 MiB y una sesión) y X (red activada, sin ser miembro). La demanda de 2 GiB se descuenta de `POIMEN_MEMORY_BUDGET_MIB` y no reserva memoria real. La prueba comprueba lo siguiente:
+
+- X conoce los identificadores públicos, pero `mesh sessions` falla, recibe 0 bytes y no aparece como candidato. B y C no arrancan nada para X.
+- A tiene cuota en B y C, pero no tiene permiso de lectura: no ve terminales. C tampoco ve los de A.
+- `--provider codex` queda fuera de `allowed_providers`: C lo excluye con `provider_not_allowed`.
+- La tarea de 2 GiB va a C. El origen queda excluido por memoria o presión y B por `insufficient_margin`. Con C ocupado, la segunda tarea espera con `slots_full`, también después de reiniciar A.
+- Se libera el hueco y A se congela tras su compromiso y antes del acuse (`SIGSTOP`, estado `reconciling`). A reinicia y reenvía con el mismo UUID: la asignación no cambia, C registra dos arranques en total, sin duplicados, y no quedan reservas activas.
+
+```sh
+cargo build --locked -p poimen-netd --bin poimen-net
+POIMEN_TEST_REVISION=$(git rev-parse HEAD) \
+  cargo test --locked -p poimen-cli --test capacity -- three_hosts:: --nocapture
+```
+
+La línea `evidence {...}` recoge la revisión, la topología, la ruta (`transport`, `rtt_ms`), los controles, los tiempos de espera y desde la liberación hasta el arranque, los arranques por equipo, los duplicados y los bytes no autorizados. Usa `mode: simulated-loopback`. Las tareas simples no llevan contexto, así que los bytes en frío y en caliente y la revisión fijada se prueban en `scoped::`.
+
+**Ensayo con tres equipos reales (validación de versión).** Sigue el [ejemplo con tres equipos](#ejemplo-con-tres-equipos) con `--memory-mib 2048`, B ofreciendo 1024 MiB y C 3072 MiB. Usa tareas y conversaciones sintéticas, nunca claves, invitaciones ni transcripciones reales.
+
+1. Desde un cuarto equipo sin invitación, `poimen mesh sessions ID_DE_B` debe fallar.
+2. Envía dos tareas con `poimen mesh capacity submit`. La primera va a C y la segunda espera con `slots_full`.
+3. Reinicia el daemon de A, termina la tarea de C y comprueba con `poimen mesh capacity show` que la segunda arranca una sola vez.
+4. Anota la revisión (`poimen --version` y SHA), la ruta de `poimen mesh fleet --json`, los tiempos y los arranques observados. Indica `mode: multi-host` para separar esta evidencia de la simulada.

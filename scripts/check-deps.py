@@ -18,6 +18,7 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "netd": {"net", "protocol", "daemon", "domain", "local", "sdk"},  # the network helper binary; the rest are dev-dependencies for its tests
     "cli": {"mcp", "local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
+TEST_EDGES = {("cli", "vt")}  # real terminal decoding in CLI end-to-end tests
 PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # libc supplies local credentials and configuration file flags
 PTY_OWNER = "holder"
 
@@ -32,7 +33,7 @@ for p in meta["packages"]:
         continue
     for d in p["dependencies"]:
         dep = d["name"].removeprefix("poimen-")
-        if d["name"].startswith("poimen-") and dep not in ALLOWED[name]:
+        if d["name"].startswith("poimen-") and dep not in ALLOWED[name] and not (d["kind"] == "dev" and (name, dep) in TEST_EDGES):
             errors.append(f"{p['name']} -> {d['name']}: edge not allowed")
         if d["name"] in PTY_CRATES and name != PTY_OWNER and (name, d["name"]) not in {("local", "libc"), ("config", "libc")}:
             errors.append(f"{p['name']} -> {d['name']}: only poimen-{PTY_OWNER} may depend on PTY or OS process crates")

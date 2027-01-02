@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod catalog;
+mod flow;
 pub mod limits;
 mod load;
 mod lua;
@@ -14,6 +15,7 @@ mod resolve;
 pub mod roles;
 mod schema;
 pub mod skills;
+pub use flow::FlowLimits;
 pub mod worktree;
 
 pub use catalog::builtin_typed_templates;

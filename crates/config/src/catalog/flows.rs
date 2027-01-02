@@ -1,6 +1,6 @@
 use super::{Catalog, Proposal, check_root, error, precedence, templates::starters};
 use crate::{patterns, validate_slug};
-use poimen_domain::flow::{Diagnostic, Flow, MAX_DOCUMENT_BYTES};
+use poimen_domain::flow::{Diagnostic, Flow, MAX_DOCUMENT_BYTES, Relation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -119,11 +119,16 @@ impl Catalog<'_> {
                 topic.name, topic.partitions
             ));
         }
-        let sources: BTreeMap<_, _> = graph
+        let mut sources: BTreeMap<_, _> = graph
             .edges
             .iter()
             .map(|e| ((&e.to, &e.input), &e.from))
             .collect();
+        for relation in &graph.relations {
+            if let Relation::Delegates(c) | Relation::Feeds(c) = relation {
+                sources.insert((&c.to, &c.input), &c.from);
+            }
+        }
         for node in &graph.nodes {
             let role = self.role(&node.role)?;
             let mut tags = Vec::new();
