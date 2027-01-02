@@ -2,6 +2,7 @@
 
 use poimen_domain::session::SessionId;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use std::collections::BTreeSet;
 
 /// Orientation of a split container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +300,59 @@ impl PaneLayout {
 
     pub fn focused(&self) -> Option<SessionId> {
         self.focused
+    }
+
+    pub fn root(&self) -> Option<&SplitNode> {
+        self.root.as_ref()
+    }
+
+    /// Reconstruct a `PaneLayout` from persisted parts, clamping split ratios and reconciling
+    /// `focused` and `zoomed` invariants (#646).
+    pub fn from_parts(
+        mut root: Option<SplitNode>,
+        focused: Option<SessionId>,
+        zoomed: bool,
+    ) -> Self {
+        fn clamp_ratios(node: &mut SplitNode) {
+            if let SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = node
+            {
+                *ratio = (*ratio).clamp(MIN_RATIO, MAX_RATIO);
+                clamp_ratios(first);
+                clamp_ratios(second);
+            }
+        }
+        if let Some(ref mut r) = root {
+            clamp_ratios(r);
+        }
+        let mut layout = Self {
+            root,
+            focused: None,
+            zoomed: false,
+        };
+        let leaves = layout.leaves();
+        layout.focused = focused
+            .filter(|f| leaves.contains(f))
+            .or_else(|| leaves.first().copied());
+        layout.zoomed = zoomed && leaves.len() > 1;
+        layout
+    }
+
+    /// Remove every leaf not present in `live`, collapsing parent splits cleanly without panics
+    /// or orphan leaves (#646).
+    pub fn retain_sessions(&mut self, live: &BTreeSet<SessionId>) {
+        let dead: Vec<SessionId> = self
+            .leaves()
+            .into_iter()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for sid in dead {
+            self.remove_session(sid);
+        }
     }
 
     pub fn is_zoomed(&self) -> bool {
