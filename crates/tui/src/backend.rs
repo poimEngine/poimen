@@ -2050,6 +2050,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
     let mut needs_draw = true;
+    let mut drain_input = false;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
@@ -2744,12 +2745,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 Instant::now(),
             )
         };
-        let wake = ui_wakeup
-            .wait_for_input_or_wake(wait_timeout)
-            .map_err(|e| format!("poll error: {e}"))?;
-        if wake == WakeResult::Terminal
-            && event::poll(Duration::from_millis(5)).map_err(|e| format!("poll error: {e}"))?
-        {
+        let has_event = if drain_input {
+            // Drain any remaining events already buffered inside crossterm's userspace queue from
+            // a multi-key burst before going back to OS `poll(2)`, while still giving an in-flight
+            // escape sequence (e.g. `F9` `\x1b[20~`) enough time to assemble completely.
+            let ready =
+                event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?;
+            if !ready {
+                drain_input = false;
+            }
+            ready
+        } else {
+            let wake = ui_wakeup
+                .wait_for_input_or_wake(wait_timeout)
+                .map_err(|e| format!("poll error: {e}"))?;
+            wake == WakeResult::Terminal
+                && event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?
+        };
+        if has_event {
+            drain_input = true;
             pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {

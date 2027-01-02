@@ -1094,15 +1094,15 @@ wireguard_iface = "wg0"
 
     writer.write_all(b"s").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "staged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " staged hello.txt");
 
     writer.write_all(b"u").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "unstaged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " unstaged hello.txt");
 
     writer.write_all(b"s").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "staged hello.txt");
+    wait_screen_contains(&rx, &mut screen, " staged hello.txt");
 
     // Press `c` in Changes modal -> opens `:commit ` command bar -> complete message and Enter!
     writer.write_all(b"ce2e tui commit\r").unwrap();
