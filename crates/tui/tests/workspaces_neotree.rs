@@ -157,6 +157,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
@@ -1262,5 +1263,223 @@ fn actions_scroll_search_and_click_in_the_visible_window() {
             menu.input(&click(back.x, back.y), &metrics, true),
             Some(Action::None)
         );
+    }
+}
+
+#[test]
+fn sidebar_02_presentation_grouping_settle_snooze_and_rules_9_to_12_audit() {
+    use poimen_tui::workspace_tree::{
+        HostFilter, SidebarGrouping, SidebarPresentation, canonical_provider_name,
+    };
+
+    // Rule 10: company names are never displayed; only product names.
+    assert_eq!(canonical_provider_name("Anthropic"), "Claude");
+    assert_eq!(canonical_provider_name("openai"), "Codex");
+    assert_eq!(canonical_provider_name("Google"), "Gemini");
+    assert_eq!(
+        canonical_provider_name("anthropic/claude-opus"),
+        "claude-opus"
+    );
+    assert_eq!(canonical_provider_name("codex"), "codex");
+
+    // 02 §3.2: Presentation × Grouping matrix and automatic fallback (never by provider).
+    let (mut state, w1, w2, _t1, _t2, _t3) = multi_workspace_state();
+    assert_eq!(state.sidebar.presentation, SidebarPresentation::AllProjects);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Project);
+    assert_eq!(
+        SidebarGrouping::available_for(SidebarPresentation::SingleProject),
+        &[
+            SidebarGrouping::None,
+            SidebarGrouping::Host,
+            SidebarGrouping::Status
+        ]
+    );
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::SingleProject);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Status);
+    let single_rows = state.tree_rows();
+    // SingleProject scopes to active workspace w1 and excludes w2's reviewer.
+    assert!(
+        single_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::GroupHeader { label, .. } if label == "Waiting"))
+    );
+    assert!(
+        !single_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { agent_name: Some(n), .. } if n == "reviewer"))
+    );
+
+    // Switching to ProjectRail from Project falls back to Host and renders clickable rail tiles.
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::AllProjects);
+    state.sidebar.set_grouping(SidebarGrouping::Project);
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::ProjectRail);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Host);
+    let (rail_metrics, rail_screen) = render_metrics(&state, 100, 28);
+    assert!(
+        rail_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectRailWorkspace(w1)),
+        "rail must expose w1 tile:\n{rail_screen}"
+    );
+    assert!(
+        rail_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectRailWorkspace(w2)),
+        "rail must expose w2 tile:\n{rail_screen}"
+    );
+
+    // AllProjects + None shows flat list with per-row project context (`02 §3.5`).
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::AllProjects);
+    state.sidebar.set_grouping(SidebarGrouping::None);
+    let flat_rows = state.tree_rows();
+    assert_eq!(flat_rows.len(), 3);
+    assert!(flat_rows.iter().all(|r| matches!(
+        r,
+        TreeRow::Pane {
+            project_context: Some(_),
+            ..
+        }
+    )));
+
+    // Settle (`s`) & Hide settled (`f`): settled ongoing session hides when hide_settled is on.
+    state.sidebar.set_grouping(SidebarGrouping::Project);
+    let s2 = SessionId::new(2); // Waiting
+    let s3 = SessionId::new(3); // Ongoing
+    assert!(state.sidebar.toggle_settle(s3));
+    assert_eq!(
+        state.sidebar.effective_activity(s3, AgentActivity::Ongoing),
+        AgentActivity::Settled
+    );
+    state.sidebar.hide_settled = true;
+    assert!(
+        !state
+            .tree_rows()
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { session, .. } if *session == s3))
+    );
+    state.sidebar.hide_settled = false;
+
+    // Snooze (`Z`) & Hide snoozed (`F`): auto-wakes when session enters Waiting (`02 §3.3`/`§3.5`).
+    let now = Instant::now();
+    assert!(
+        state
+            .sidebar
+            .toggle_snooze(s3, now, Duration::from_secs(3600))
+    );
+    state.sidebar.hide_snoozed = true;
+    assert!(
+        !state
+            .sidebar
+            .should_show_local_session(&state.sessions[2], now)
+    );
+    // Snoozing a session that transitions to Waiting wakes it immediately!
+    assert!(
+        state
+            .sidebar
+            .toggle_snooze(s2, now, Duration::from_secs(3600))
+    );
+    assert!(
+        state
+            .sidebar
+            .should_show_local_session(&state.sessions[1], now)
+    );
+    let woken = state.sidebar.prune_and_wake(&state.sessions, now);
+    assert_eq!(woken, vec![s2]);
+    assert!(!state.sidebar.is_snoozed(s2, now));
+
+    // Host filter Local/Cloud: Cloud hides local sessions.
+    state.sidebar.hide_snoozed = false;
+    state.sidebar.host_filter = HostFilter::Cloud;
+    assert!(state.tree_rows().is_empty());
+    state.sidebar.clear_filters();
+
+    // NAV keybindings for Sidebar 02 controls (`s`, `Z`, `v`, `g`, `f`, `F`, `O`, `Ctrl+1/2/3`).
+    let mut router = InputRouter::default();
+    router.focus = FocusMode::Nav;
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE)),
+        Action::SidebarToggleSettle
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT)),
+        Action::SidebarToggleSnooze
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE)),
+        Action::SidebarCyclePresentation
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+        Action::SidebarCycleGrouping
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE)),
+        Action::SidebarToggleHideSettled
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('F'), KeyModifiers::SHIFT)),
+        Action::SidebarToggleHideSnoozed
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('O'), KeyModifiers::SHIFT)),
+        Action::SidebarCycleHostFilter
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('2'), KeyModifiers::CONTROL)),
+        Action::SidebarSetPresentation(SidebarPresentation::SingleProject)
+    );
+
+    // Contract `00` Rule 9 & 10 audit across Workspaces & Agents rows:
+    // No pane or agent row may start with a status icon, and company names must never appear.
+    state.sessions[0].agent_provider = Some("Anthropic".into());
+    state.sessions[1].agent_provider = Some("OpenAI".into());
+    let (audit_metrics, audit_screen) = render_metrics(&state, 120, 32);
+    assert!(
+        !audit_screen.contains("Anthropic") && !audit_screen.contains("OpenAI"),
+        "company names must not appear:\n{audit_screen}"
+    );
+    assert!(
+        audit_screen.contains("Claude") && audit_screen.contains("Codex"),
+        "product names must appear:\n{audit_screen}"
+    );
+    assert!(
+        audit_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::CycleSidebarPresentation)
+    );
+    assert!(
+        audit_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::CycleSidebarGrouping)
+    );
+    let status_glyphs = ['!', '●', '○', '✓', '✗', '·', '◷', '?'];
+    for line in audit_screen.lines() {
+        if let Some(after_border) = line.strip_prefix('│')
+            && let Some(cell) = after_border.split('│').next()
+        {
+            let trimmed = cell.trim_start().trim_start_matches('>');
+            if trimmed.contains("lead")
+                || trimmed.contains("worker-1")
+                || trimmed.contains("reviewer")
+            {
+                let first = trimmed.chars().next().unwrap_or(' ');
+                assert!(
+                    !status_glyphs.contains(&first),
+                    "row must not lead with status glyph `{first}`: {cell:?}"
+                );
+            }
+        }
     }
 }

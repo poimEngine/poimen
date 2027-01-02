@@ -124,6 +124,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)

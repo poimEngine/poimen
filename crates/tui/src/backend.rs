@@ -1640,6 +1640,9 @@ fn refresh_attention_inbox(
     } else {
         None
     };
+    state
+        .sidebar
+        .prune_and_wake(&state.sessions, Instant::now());
     state.attention.rebuild(
         &state.sessions,
         &state.unseen_attention,
@@ -1980,6 +1983,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
     sync_selected_to_focused(&mut state);
@@ -2046,6 +2050,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
     let mut needs_draw = true;
+    let mut drain_input = false;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
@@ -2740,12 +2745,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 Instant::now(),
             )
         };
-        let wake = ui_wakeup
-            .wait_for_input_or_wake(wait_timeout)
-            .map_err(|e| format!("poll error: {e}"))?;
-        if wake == WakeResult::Terminal
-            && event::poll(Duration::from_millis(5)).map_err(|e| format!("poll error: {e}"))?
-        {
+        let has_event = if drain_input {
+            // Drain any remaining events already buffered inside crossterm's userspace queue from
+            // a multi-key burst before going back to OS `poll(2)`, while still giving an in-flight
+            // escape sequence (e.g. `F9` `\x1b[20~`) enough time to assemble completely.
+            let ready =
+                event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?;
+            if !ready {
+                drain_input = false;
+            }
+            ready
+        } else {
+            let wake = ui_wakeup
+                .wait_for_input_or_wake(wait_timeout)
+                .map_err(|e| format!("poll error: {e}"))?;
+            wake == WakeResult::Terminal
+                && event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?
+        };
+        if has_event {
+            drain_input = true;
             pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {
@@ -2775,6 +2793,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             if let Some(studio) = fanout.as_mut()
                 && !matches!(event, Event::Resize(..))
             {
+                if matches!(event, Event::Mouse(..)) && !state.tui.mouse {
+                    continue;
+                }
                 use crate::fanout::{FanoutEffect as E, FanoutUpdate as U, spawn};
                 use poimen_sdk::fanout as call;
                 needs_draw = true;
@@ -3150,7 +3171,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         None
                     } else if let Some(rs_studio) = roles_skills_studio.as_mut() {
                         needs_draw = true;
-                        match rs_studio.handle_key(key) {
+                        let jump = if rs_studio.accepts_nav_switch() {
+                            match key.code {
+                                KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
+                                KeyCode::Char('N') => Some(Action::OpenNetwork),
+                                KeyCode::Char('P') => Some(Action::OpenPatternsOverlay),
+                                KeyCode::Char('T') => Some(Action::OpenTasksOverlay),
+                                KeyCode::Char('G') => Some(Action::OpenChangesOverlay),
+                                KeyCode::Char('?') => Some(Action::OpenHelpOverlay),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(next_action) = jump {
+                            roles_skills_studio = None;
+                            state.overlay = OverlayMode::None;
+                            Some(next_action)
+                        } else {
+                            match rs_studio.handle_key(key) {
                             crate::roles_skills_studio::RolesSkillsEffect::Stay => {}
                             crate::roles_skills_studio::RolesSkillsEffect::Close => {
                                 roles_skills_studio = None;
@@ -3254,7 +3293,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                             }
                         }
-                        None
+                            None
+                        }
                     } else if let Some(ops) = ops_studio.as_mut() {
                         needs_draw = true;
                         match ops.handle_key(key) {
@@ -3376,47 +3416,66 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         None
                     } else if let Some(studio) = patterns_studio.as_mut() {
                         needs_draw = true;
-                        match studio.handle_key(key) {
-                            crate::patterns_studio::StudioEffect::Stay => {}
-                            crate::patterns_studio::StudioEffect::Close => {
-                                patterns_studio = None;
-                                state.overlay = OverlayMode::None;
-                                router.focus = FocusMode::Pty;
+                        let jump = if studio.accepts_nav_switch() {
+                            match key.code {
+                                KeyCode::Char('R') => Some(Action::OpenRolesOverlay),
+                                KeyCode::Char('S') => Some(Action::OpenSkillsOverlay),
+                                KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
+                                KeyCode::Char('N') => Some(Action::OpenNetwork),
+                                KeyCode::Char('T') => Some(Action::OpenTasksOverlay),
+                                KeyCode::Char('G') => Some(Action::OpenChangesOverlay),
+                                KeyCode::Char('?') => Some(Action::OpenHelpOverlay),
+                                _ => None,
                             }
-                            crate::patterns_studio::StudioEffect::OpenEditor {
-                                initial,
-                                suffix,
-                            } => match guard.edit_in_external_editor(&initial, suffix) {
-                                Ok(edited) => studio.apply_editor_result(edited),
-                                Err(e) => studio.notice = e,
-                            },
-                            crate::patterns_studio::StudioEffect::PatternsChanged => {
-                                if let Some(root) = cfg_root.as_deref() {
-                                    project_cfg = detect_project_config();
-                                    reload_config_quiet(
-                                        &mut state,
-                                        &mut current_cfg,
-                                        &mut router,
-                                        &mut guard,
-                                        root,
-                                        project_cfg.as_deref(),
-                                        euid,
-                                    );
+                        } else {
+                            None
+                        };
+                        if let Some(next_action) = jump {
+                            patterns_studio = None;
+                            state.overlay = OverlayMode::None;
+                            Some(next_action)
+                        } else {
+                            match studio.handle_key(key) {
+                                crate::patterns_studio::StudioEffect::Stay => {}
+                                crate::patterns_studio::StudioEffect::Close => {
+                                    patterns_studio = None;
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
                                 }
-                            }
-                            crate::patterns_studio::StudioEffect::RunEventPattern {
-                                pattern_name,
-                                flow,
-                                goal,
-                                task_uid,
-                            } => {
-                                if let Some(ws) = state.active_workspace {
-                                    let cwd = std::env::current_dir()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_else(|_| ".".into());
-                                    match serde_json::to_string(&flow) {
-                                        Ok(flow_json) => {
-                                            let req = RequestBody::EventRun {
+                                crate::patterns_studio::StudioEffect::OpenEditor {
+                                    initial,
+                                    suffix,
+                                } => match guard.edit_in_external_editor(&initial, suffix) {
+                                    Ok(edited) => studio.apply_editor_result(edited),
+                                    Err(e) => studio.notice = e,
+                                },
+                                crate::patterns_studio::StudioEffect::PatternsChanged => {
+                                    if let Some(root) = cfg_root.as_deref() {
+                                        project_cfg = detect_project_config();
+                                        reload_config_quiet(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            &mut router,
+                                            &mut guard,
+                                            root,
+                                            project_cfg.as_deref(),
+                                            euid,
+                                        );
+                                    }
+                                }
+                                crate::patterns_studio::StudioEffect::RunEventPattern {
+                                    pattern_name,
+                                    flow,
+                                    goal,
+                                    task_uid,
+                                } => {
+                                    if let Some(ws) = state.active_workspace {
+                                        let cwd = std::env::current_dir()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|_| ".".into());
+                                        match serde_json::to_string(&flow) {
+                                            Ok(flow_json) => {
+                                                let req = RequestBody::EventRun {
                                                 action: poimen_protocol::coordination::EventRunAction::Start {
                                                     workspace: ws,
                                                     pattern_name: pattern_name.clone(),
@@ -3429,77 +3488,78 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                                     task_uid,
                                                 },
                                             };
-                                            match daemon.call(req) {
-                                                Ok(ResponseBody::EventRun { data }) => {
-                                                    let uid =
-                                                        data["run_uid"].as_str().unwrap_or("?");
-                                                    state.status_message = Some(format!(
-                                                        "Started pattern '{pattern_name}' (run {uid})"
-                                                    ));
-                                                    patterns_studio = None;
-                                                    state.overlay = OverlayMode::None;
-                                                    router.focus = FocusMode::Pty;
+                                                match daemon.call(req) {
+                                                    Ok(ResponseBody::EventRun { data }) => {
+                                                        let uid =
+                                                            data["run_uid"].as_str().unwrap_or("?");
+                                                        state.status_message = Some(format!(
+                                                            "Started pattern '{pattern_name}' (run {uid})"
+                                                        ));
+                                                        patterns_studio = None;
+                                                        state.overlay = OverlayMode::None;
+                                                        router.focus = FocusMode::Pty;
+                                                    }
+                                                    Ok(ResponseBody::Error { message, .. }) => {
+                                                        studio.notice = message;
+                                                    }
+                                                    Ok(_) => {
+                                                        studio.notice =
+                                                            "Unexpected daemon response".into();
+                                                    }
+                                                    Err(e) => studio.notice = e,
                                                 }
-                                                Ok(ResponseBody::Error { message, .. }) => {
-                                                    studio.notice = message;
-                                                }
-                                                Ok(_) => {
-                                                    studio.notice =
-                                                        "Unexpected daemon response".into();
-                                                }
-                                                Err(e) => studio.notice = e,
                                             }
+                                            Err(e) => studio.notice = e.to_string(),
                                         }
-                                        Err(e) => studio.notice = e.to_string(),
+                                    } else {
+                                        studio.notice = "Select a workspace first".into();
                                     }
-                                } else {
-                                    studio.notice = "Select a workspace first".into();
                                 }
-                            }
-                            crate::patterns_studio::StudioEffect::RunClassicPattern {
-                                name,
-                                goal,
-                            } => {
-                                let active_cfg = current_cfg
-                                    .as_ref()
-                                    .map(|c| c.get().config.clone())
-                                    .unwrap_or_default();
-                                patterns_studio = None;
-                                state.overlay = OverlayMode::None;
-                                run_pattern_in_tui(
-                                    &mut daemon,
-                                    &runtime_dir,
-                                    &mut state,
-                                    &mut tab_layouts,
-                                    &mut router,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                    &name,
-                                    (!goal.is_empty()).then_some(goal.as_str()),
-                                );
-                            }
-                            crate::patterns_studio::StudioEffect::RequestNewRole => {
-                                let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
-                                let cwd =
-                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                                let active_cfg = current_cfg
-                                    .as_ref()
-                                    .map(|c| c.get().config.clone())
-                                    .unwrap_or_default();
-                                let live: Vec<_> = state
-                                    .sessions
-                                    .iter()
-                                    .filter_map(|s| {
-                                        Some(crate::roles_skills_studio::LiveAgentRef {
-                                            name: s
-                                                .agent_name
-                                                .clone()
-                                                .unwrap_or_else(|| s.id.to_string()),
-                                            role: s.agent_role.clone()?,
+                                crate::patterns_studio::StudioEffect::RunClassicPattern {
+                                    name,
+                                    goal,
+                                } => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    patterns_studio = None;
+                                    state.overlay = OverlayMode::None;
+                                    run_pattern_in_tui(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut router,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                        &name,
+                                        (!goal.is_empty()).then_some(goal.as_str()),
+                                    );
+                                }
+                                crate::patterns_studio::StudioEffect::RequestNewRole => {
+                                    let root =
+                                        cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                                    let cwd = std::env::current_dir()
+                                        .unwrap_or_else(|_| PathBuf::from("."));
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let live: Vec<_> = state
+                                        .sessions
+                                        .iter()
+                                        .filter_map(|s| {
+                                            Some(crate::roles_skills_studio::LiveAgentRef {
+                                                name: s
+                                                    .agent_name
+                                                    .clone()
+                                                    .unwrap_or_else(|| s.id.to_string()),
+                                                role: s.agent_role.clone()?,
+                                            })
                                         })
-                                    })
-                                    .collect();
-                                match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
+                                        .collect();
+                                    match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
                                     &root,
                                     &cwd,
                                     &active_cfg,
@@ -3508,9 +3568,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Ok(modal) => roles_skills_studio = Some(modal),
                                     Err(e) => studio.notice = e,
                                 }
+                                }
                             }
+                            None
                         }
-                        None
                     } else if state.overlay == OverlayMode::Work {
                         needs_draw = true;
                         if work.as_mut().is_none_or(|console| {
@@ -3584,31 +3645,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 router.focus = FocusMode::Pty;
                                 None
                             }
-                            KeyCode::Char('R') => {
-                                state.overlay = OverlayMode::Roles;
-                                state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
-                                None
-                            }
+                            KeyCode::Char('R') => Some(Action::OpenRolesOverlay),
                             KeyCode::Char('S') if state.overlay == OverlayMode::Attention => {
                                 state.attention.toggle_show_snoozed();
                                 state.overlay_selected = 0;
                                 None
                             }
-                            KeyCode::Char('S') => {
-                                state.overlay = OverlayMode::Skills;
-                                state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
-                                None
-                            }
+                            KeyCode::Char('S') => Some(Action::OpenSkillsOverlay),
                             KeyCode::Char('G')
                                 if state.overlay == OverlayMode::Changes
                                     && state.changes.diff_focused =>
@@ -3635,13 +3678,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                             KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
                             KeyCode::Char('N') => Some(Action::OpenNetwork),
-                            KeyCode::Char('P') => {
-                                state.pattern_rows =
-                                    load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
-                                state.overlay = OverlayMode::Patterns;
-                                state.overlay_selected = 0;
-                                None
-                            }
+                            KeyCode::Char('P') => Some(Action::OpenPatternsOverlay),
                             KeyCode::Char('?') => {
                                 state.overlay_selected = 0;
                                 state.overlay = if state.overlay == OverlayMode::Help {
@@ -4036,6 +4073,33 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         needs_draw = true;
                         continue;
                     }
+                    if let Some(ops) = ops_studio.as_mut() {
+                        match ops.handle_mouse(mouse) {
+                            crate::ops_studio::OpsEffect::Stay => {}
+                            crate::ops_studio::OpsEffect::Close => {
+                                ops_studio = None;
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                            }
+                            crate::ops_studio::OpsEffect::Refresh => {
+                                refresh_ops_studio(ops, &mut daemon);
+                            }
+                            _ => {}
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
+                    if let Some(studio) = patterns_studio.as_mut() {
+                        if let crate::patterns_studio::StudioEffect::Close =
+                            studio.handle_mouse(mouse)
+                        {
+                            patterns_studio = None;
+                            state.overlay = OverlayMode::None;
+                            router.focus = FocusMode::Pty;
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
                     let col = mouse.column;
                     let row = mouse.row;
                     if state.overlay == OverlayMode::None
@@ -4161,6 +4225,51 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     ) {
                                         state.tree_selected = index;
                                     }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::ToggleGroupHeader(idx)) => {
+                                    if let Some(TreeRow::GroupHeader { key, .. }) =
+                                        state.tree_rows().get(idx).cloned()
+                                    {
+                                        if !state.sidebar.collapsed_groups.remove(&key) {
+                                            state.sidebar.collapsed_groups.insert(key);
+                                        }
+                                        state.tree_selected = idx;
+                                        router.focus = FocusMode::Nav;
+                                    }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::CycleSidebarPresentation) => {
+                                    Some(Action::SidebarCyclePresentation)
+                                }
+                                Some(HitAction::CycleSidebarGrouping) => {
+                                    Some(Action::SidebarCycleGrouping)
+                                }
+                                Some(HitAction::CycleSidebarHostFilter) => {
+                                    Some(Action::SidebarCycleHostFilter)
+                                }
+                                Some(HitAction::ToggleHideSettled) => {
+                                    Some(Action::SidebarToggleHideSettled)
+                                }
+                                Some(HitAction::ToggleHideSnoozed) => {
+                                    Some(Action::SidebarToggleHideSnoozed)
+                                }
+                                Some(HitAction::SelectRailWorkspace(ws)) => {
+                                    state.active_workspace = Some(ws);
+                                    if let Some(s) =
+                                        state.sessions.iter().find(|s| s.workspace == Some(ws))
+                                    {
+                                        let sid = s.id;
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                    }
+                                    state.tree_selected = 0;
                                     needs_draw = true;
                                     None
                                 }
@@ -5187,6 +5296,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             let rows = state.tree_rows();
                             if let Some(row) = rows.get(state.tree_selected).cloned() {
                                 match row {
+                                    TreeRow::GroupHeader { key, .. } => {
+                                        if !state.sidebar.collapsed_groups.remove(&key) {
+                                            state.sidebar.collapsed_groups.insert(key);
+                                        }
+                                    }
                                     TreeRow::Workspace { id, .. } => {
                                         state.collapsed_workspaces.remove(&id);
                                         if let Some(s) =
@@ -5227,6 +5341,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let rows = state.tree_rows();
                         if let Some(row) = rows.get(state.tree_selected).cloned() {
                             match row {
+                                TreeRow::GroupHeader { key, .. } => {
+                                    state.sidebar.collapsed_groups.insert(key);
+                                }
                                 TreeRow::Workspace { id, .. } => {
                                     state.collapsed_workspaces.insert(id);
                                 }
@@ -5252,6 +5369,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let rows = state.tree_rows();
                         if let Some(row) = rows.get(state.tree_selected).cloned() {
                             match row {
+                                TreeRow::GroupHeader { key, collapsed, .. } => {
+                                    if collapsed {
+                                        state.sidebar.collapsed_groups.remove(&key);
+                                    } else {
+                                        state.sidebar.collapsed_groups.insert(key);
+                                    }
+                                }
                                 TreeRow::Workspace { id, collapsed, .. } => {
                                     if collapsed {
                                         state.collapsed_workspaces.remove(&id);
@@ -5484,6 +5608,98 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::ToggleSidebar => {
                         state.sidebar_open = !state.sidebar_open;
+                    }
+                    Action::SidebarToggleSettle => {
+                        let target = state
+                            .tree_rows()
+                            .get(state.tree_selected)
+                            .and_then(|row| match row {
+                                TreeRow::Pane { session, .. } => Some(*session),
+                                _ => None,
+                            })
+                            .or_else(|| state.panes.focused());
+                        if let Some(sid) = target {
+                            let settled = state.sidebar.toggle_settle(sid);
+                            state.status_message = Some(if settled {
+                                format!("Settled {sid}")
+                            } else {
+                                format!("Unsettled {sid}")
+                            });
+                        }
+                    }
+                    Action::SidebarToggleSnooze => {
+                        let target = state
+                            .tree_rows()
+                            .get(state.tree_selected)
+                            .and_then(|row| match row {
+                                TreeRow::Pane { session, .. } => Some(*session),
+                                _ => None,
+                            })
+                            .or_else(|| state.panes.focused());
+                        if let Some(sid) = target {
+                            let snoozed = state.sidebar.toggle_snooze(
+                                sid,
+                                Instant::now(),
+                                crate::workspace_tree::DEFAULT_SIDEBAR_SNOOZE,
+                            );
+                            state.status_message = Some(if snoozed {
+                                format!("Snoozed {sid} (1h; auto-wakes on waiting)")
+                            } else {
+                                format!("Unsnoozed {sid}")
+                            });
+                        }
+                    }
+                    Action::SidebarCyclePresentation => {
+                        state.sidebar.cycle_presentation();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar: {} · {}",
+                            state.sidebar.presentation.label(),
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarSetPresentation(p) => {
+                        state.sidebar.set_presentation(p);
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar: {} · {}",
+                            state.sidebar.presentation.label(),
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarCycleGrouping => {
+                        state.sidebar.cycle_grouping();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar grouping: {}",
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarToggleHideSettled => {
+                        state.sidebar.hide_settled = !state.sidebar.hide_settled;
+                        state.tree_selected = 0;
+                        state.status_message = Some(if state.sidebar.hide_settled {
+                            "Sidebar: hiding settled".into()
+                        } else {
+                            "Sidebar: showing settled".into()
+                        });
+                    }
+                    Action::SidebarToggleHideSnoozed => {
+                        state.sidebar.hide_snoozed = !state.sidebar.hide_snoozed;
+                        state.tree_selected = 0;
+                        state.status_message = Some(if state.sidebar.hide_snoozed {
+                            "Sidebar: hiding snoozed (waiting still wakes)".into()
+                        } else {
+                            "Sidebar: showing snoozed".into()
+                        });
+                    }
+                    Action::SidebarCycleHostFilter => {
+                        state.sidebar.cycle_host_filter();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar host filter: {}",
+                            state.sidebar.host_filter.label()
+                        ));
                     }
                     Action::NewSession | Action::NewTab => {
                         let ws = state

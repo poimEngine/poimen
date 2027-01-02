@@ -368,6 +368,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
 
@@ -893,6 +894,7 @@ fn large_diff_exceeds_200_lines_and_supports_scroll_hunk_jumps_and_stale_cancell
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
     let (metrics, screen) = render_metrics(&state, 80, 24);

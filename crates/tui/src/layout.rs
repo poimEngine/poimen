@@ -9,7 +9,9 @@ use crate::focus::FocusMode;
 use crate::git_changes::{ChangesView, WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
 use crate::workspace_tree::{
-    Directory, TreeRow, build_agents_panel, build_tab_bar, workspace_tree,
+    Directory, HostFilter, SidebarGrouping, SidebarPresentation, SidebarState, TreeRow,
+    build_agents_panel_with_sidebar, build_rail_projects, build_tab_bar,
+    workspace_tree_with_sidebar,
 };
 use poimen_config::{
     BorderStyle, KeymapConfig, MachinePresence, PatternSpec, RgbColor, ThemeConfig, ThemePreset,
@@ -236,6 +238,8 @@ pub struct ViewState {
     pub selection: Option<crate::selection::PaneSelection>,
     /// Unified Global Attention Inbox (`!`, `Ctrl-b !`, `:inbox`, #643).
     pub attention: crate::attention::AttentionInbox,
+    /// Sidebar `02` presentation, grouping, filter, Settle, and Snooze state (#645).
+    pub sidebar: SidebarState,
 }
 
 /// Scrolled view of one pane's history, with the last search.
@@ -410,8 +414,10 @@ impl ViewState {
                 let pane = self.session_by_id(*session)?;
                 Some((pane.pane_id.clone()?, pane.names.pane.clone()))
             }
-            // Another machine's names are not ours to change.
-            TreeRow::Machine { .. } | TreeRow::RemotePane { .. } => None,
+            // Another machine's names or group headers are not ours to rename.
+            TreeRow::GroupHeader { .. } | TreeRow::Machine { .. } | TreeRow::RemotePane { .. } => {
+                None
+            }
         }
     }
 
@@ -429,21 +435,24 @@ impl ViewState {
     /// While a filter is typed only local rows stay: the remote ones are not searched.
     pub fn tree_rows(&self) -> Vec<TreeRow> {
         let mut rows = self.local_tree_rows();
-        if self.filter_input.is_empty() {
+        if self.filter_input.is_empty() && self.sidebar.host_filter != HostFilter::Local {
             rows.extend(crate::remote_tree::rows(&self.remote_tree));
         }
         rows
     }
 
     fn local_tree_rows(&self) -> Vec<TreeRow> {
-        workspace_tree(
+        workspace_tree_with_sidebar(
             &self.sessions,
             &self.directory,
+            self.active_workspace,
             self.active_tab,
             self.panes.focused(),
             &self.collapsed_workspaces,
             &self.collapsed_tabs,
             &self.filter_input,
+            &self.sidebar,
+            std::time::Instant::now(),
         )
     }
 
@@ -544,6 +553,13 @@ pub enum HitAction {
     ClosePane(SessionId),
     SelectSession(usize),
     ToggleWorkspace(WorkspaceId),
+    ToggleGroupHeader(usize),
+    CycleSidebarPresentation,
+    CycleSidebarGrouping,
+    CycleSidebarHostFilter,
+    ToggleHideSettled,
+    ToggleHideSnoozed,
+    SelectRailWorkspace(WorkspaceId),
     /// A row of the sidebar that belongs to another machine (by its position in the tree).
     ActivateTreeRow(usize),
     SelectTab(TabId),
@@ -1159,19 +1175,88 @@ fn render_workspace_and_agents_sidebar(
     palette: &Palette,
     metrics: &mut LayoutMetrics,
 ) {
+    let body_area =
+        if state.sidebar.presentation == SidebarPresentation::ProjectRail && area.width >= 18 {
+            let horiz = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(5), Constraint::Min(13)])
+                .split(area);
+            render_project_rail(frame, horiz[0], state, palette, &mut metrics.regions);
+            horiz[1]
+        } else {
+            area
+        };
+
     let agents = (state.sessions.len().min(u16::MAX as usize) as u16)
         .saturating_add(2)
         .max(3)
-        .min(area.height.saturating_mul(2) / 5);
+        .min(body_area.height.saturating_mul(2) / 5);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(agents)])
-        .split(area);
+        .split(body_area);
 
     render_workspace_tree_panel(frame, chunks[0], state, palette, &mut metrics.regions);
     metrics.agents_rect = Some(chunks[1]);
     metrics.agent_start =
         render_agents_panel(frame, chunks[1], state, palette, &mut metrics.regions);
+}
+
+fn render_project_rail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
+    let border_style = if ascii {
+        Style::default()
+    } else {
+        Style::default().fg(palette.border_inactive)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set)
+        .border_style(border_style);
+    let inner = block.inner(area);
+    let active_ws = state
+        .active_workspace
+        .or_else(|| state.active_session().and_then(|s| s.workspace));
+    let projects = build_rail_projects(&state.sessions, &state.directory, active_ws);
+    let mut lines = Vec::new();
+    for (idx, proj) in projects.iter().take(inner.height as usize).enumerate() {
+        let dot = if proj.has_attention { "!" } else { " " };
+        let label = format!("{:<2}{dot}", proj.initials);
+        let style = if proj.is_selected {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else if proj.has_attention && !ascii {
+            Style::default()
+                .fg(palette.accent_prefix)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        if inner.width > 0 {
+            regions.push(HitRegion {
+                rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                action: HitAction::SelectRailWorkspace(proj.id),
+            });
+        }
+        lines.push(Line::from(Span::styled(
+            fit_label(&label, inner.width),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_workspace_tree_panel(
@@ -1192,16 +1277,64 @@ fn render_workspace_tree_panel(
         Style::default().fg(palette.border_inactive)
     };
 
-    let title = if state.filter_input.is_empty() {
+    let mut title_tags = Vec::new();
+    if state.sidebar.presentation != SidebarPresentation::AllProjects {
+        title_tags.push(state.sidebar.presentation.short_label().to_string());
+    }
+    if state.sidebar.grouping != SidebarGrouping::default_for(state.sidebar.presentation) {
+        title_tags.push(state.sidebar.grouping.short_label().to_string());
+    }
+    if state.sidebar.host_filter != HostFilter::All {
+        title_tags.push(state.sidebar.host_filter.label().to_string());
+    }
+    if state.sidebar.hide_settled {
+        title_tags.push("-set".to_string());
+    }
+    if state.sidebar.hide_snoozed {
+        title_tags.push("-snz".to_string());
+    }
+    let title = if !state.filter_input.is_empty() {
+        format!(" Workspaces [/{}] ", state.filter_input)
+    } else if title_tags.is_empty() {
         " Workspaces ".to_string()
     } else {
-        format!(" Workspaces [/{}] ", state.filter_input)
+        format!(" Workspaces [{}] ", title_tags.join("·"))
     };
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
+
+    // Compact clickable presentation/grouping/filter triggers on the top border (`02 §3.1`).
+    let ctrl_style = if ascii {
+        Style::default()
+    } else {
+        Style::default().fg(palette.accent_pty)
+    };
+    let show_controls = area.width >= 20 && state.filter_input.is_empty() && title_tags.is_empty();
+    if show_controls {
+        let mut ctrl_spans = Vec::new();
+        let mut buttons: Vec<(&str, HitAction)> = vec![
+            ("[v]", HitAction::CycleSidebarPresentation),
+            ("[g]", HitAction::CycleSidebarGrouping),
+        ];
+        if area.width >= 26 {
+            buttons.push(("[f]", HitAction::ToggleHideSettled));
+        }
+        let total_w: u16 = buttons.iter().map(|(l, _)| l.len() as u16).sum();
+        let mut bx = area.right().saturating_sub(1 + total_w);
+        for (lbl, act) in buttons {
+            let w = lbl.len() as u16;
+            regions.push(HitRegion {
+                rect: Rect::new(bx, area.y, w, 1),
+                action: act,
+            });
+            ctrl_spans.push(Span::styled(lbl, ctrl_style));
+            bx = bx.saturating_add(w);
+        }
+        block = block.title_top(Line::from(ctrl_spans).right_aligned());
+    }
     let inner = block.inner(area);
 
     let rows = state.tree_rows();
@@ -1222,13 +1355,41 @@ fn render_workspace_tree_panel(
     }
     .min(rows.len().saturating_sub(1));
     let mut lines = Vec::new();
+    let flat_or_grouped = !(state.sidebar.presentation == SidebarPresentation::AllProjects
+        && state.sidebar.grouping == SidebarGrouping::Project);
 
     if rows.is_empty() {
         lines.push(Line::from(" (no matches)"));
     } else {
         for (idx, y, row) in visible_rows(&rows, selected_idx, inner.height) {
             let is_sel = focused && idx == selected_idx;
+            let mut trailing_status: Option<(String, Style)> = None;
             let (text, action, base_style) = match row {
+                TreeRow::GroupHeader {
+                    label,
+                    count,
+                    collapsed,
+                    has_attention,
+                    ..
+                } => {
+                    let arrow = if *collapsed {
+                        if ascii { ">" } else { "▸" }
+                    } else if ascii {
+                        "v"
+                    } else {
+                        "▾"
+                    };
+                    let attn = if *has_attention { " !" } else { "" };
+                    let text = format!("{arrow} {label} ({count}){attn}");
+                    let style = if *has_attention && !ascii {
+                        Style::default()
+                            .fg(palette.accent_prefix)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    (text, HitAction::ToggleGroupHeader(idx), style)
+                }
                 TreeRow::Workspace {
                     id,
                     name,
@@ -1305,12 +1466,22 @@ fn render_workspace_tree_panel(
                     activity,
                     is_focused,
                     mark,
+                    project_context,
+                    snoozed,
                     ..
                 } => {
+                    // Contract `00` Rule 9: identity on the left, status icon trailing on the right.
                     let icon = activity.icon(ascii);
                     let marker = if *is_focused { ">" } else { " " };
+                    let indent = if flat_or_grouped { " " } else { "   " };
                     let mark = mark.map(|m| format!("[{m}] ")).unwrap_or_default();
-                    let label = format!("   {marker}{icon} {mark}{pane_label} ({session})");
+                    let proj = project_context
+                        .as_deref()
+                        .map(|p| format!(" · {p}"))
+                        .unwrap_or_default();
+                    let label = format!("{indent}{marker}{mark}{pane_label}{proj} ({session})");
+                    let snooze_tag = if *snoozed { "z" } else { "" };
+                    let status_text = format!("{snooze_tag}{icon}");
                     let style = if *is_focused {
                         if ascii {
                             Style::default().add_modifier(Modifier::BOLD)
@@ -1319,9 +1490,13 @@ fn render_workspace_tree_panel(
                                 .fg(palette.accent_pty)
                                 .add_modifier(Modifier::BOLD)
                         }
+                    } else if *snoozed && !ascii {
+                        Style::default().fg(palette.border_inactive)
                     } else {
-                        activity_style(*activity, ascii, palette)
+                        Style::default()
                     };
+                    trailing_status =
+                        Some((status_text, activity_style(*activity, ascii, palette)));
                     (label, HitAction::FocusPane(*session), style)
                 }
                 TreeRow::Machine {
@@ -1386,13 +1561,28 @@ fn render_workspace_tree_panel(
                     action,
                 });
             }
-            let mut line = Line::styled(fit_label(&text, width), row_style);
-            if is_sel || close.is_some() {
-                line.push_span(Span::styled(
-                    " ".repeat(usize::from(width).saturating_sub(line.width())),
-                    row_style,
-                ));
-            }
+            let mut line = if let Some((trailing, st_style)) = trailing_status {
+                let trailing_w = Span::raw(&trailing).width() as u16;
+                let left_room = width.saturating_sub(trailing_w.saturating_add(1));
+                let left_fit = fit_label(&text, left_room);
+                let pad = usize::from(width)
+                    .saturating_sub(Span::raw(&left_fit).width() + usize::from(trailing_w));
+                let end_style = if is_sel { row_style } else { st_style };
+                Line::from(vec![
+                    Span::styled(left_fit, row_style),
+                    Span::styled(" ".repeat(pad), row_style),
+                    Span::styled(trailing, end_style),
+                ])
+            } else {
+                let mut l = Line::styled(fit_label(&text, width), row_style);
+                if is_sel || close.is_some() {
+                    l.push_span(Span::styled(
+                        " ".repeat(usize::from(width).saturating_sub(l.width())),
+                        row_style,
+                    ));
+                }
+                l
+            };
             if let Some(action) = close {
                 let glyph = if ascii { "[x]" } else { "[×]" };
                 let style = if ascii || is_sel {
@@ -1422,10 +1612,12 @@ fn render_agents_panel(
 ) -> usize {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
-    let entries = build_agents_panel(
+    let entries = build_agents_panel_with_sidebar(
         &state.sessions,
         state.panes.focused(),
         &state.unseen_attention,
+        &state.sidebar,
+        std::time::Instant::now(),
     );
     let active_count = entries
         .iter()
@@ -1469,6 +1661,8 @@ fn render_agents_panel(
             .take(inner.height as usize)
             .enumerate()
         {
+            // Contract `00` Rules 9 & 10: identity (with product name only) on the left,
+            // canonical status label + icon trailing on the right.
             let icon = entry.activity.icon(ascii);
             let loc = match (entry.workspace, entry.tab) {
                 (Some(w), Some(t)) => format!(" {w}:t{}", t.number()),
@@ -1480,25 +1674,45 @@ fn render_agents_panel(
                 (None, Some(p)) => format!(" [{p}]"),
                 (None, None) => String::new(),
             };
-            let unseen_tag = if entry.unseen { " *" } else { "" };
+            let unseen_tag = if entry.unseen { "*" } else { "" };
+            let snooze_tag = if entry.snoozed { "z " } else { "" };
             let mark = entry.mark.map(|m| format!("[{m}] ")).unwrap_or_default();
-            let name = format!("{icon} {mark}{}", entry.display_name);
             let activity = entry.activity.label();
-            let text = if inner.width < 26 {
-                let room = inner.width.saturating_sub((activity.len() + 1) as u16);
-                let name = fit_label(&name, room);
-                let pad = usize::from(room).saturating_sub(Span::raw(&name).width());
-                format!("{name}{} {activity}", " ".repeat(pad))
+            let full_trailing = format!("{snooze_tag}{activity}{unseen_tag} {icon}");
+            let compact_trailing = format!("{snooze_tag}{unseen_tag}{icon}");
+            let full_w = Span::raw(&full_trailing).width();
+            let compact_w = Span::raw(&compact_trailing).width();
+            let base_left = format!("{mark}{}", entry.display_name);
+            let with_id = format!("{base_left}{identity_tag}");
+
+            // Prefer full `[role·provider]` identity on wide sidebars (`>= 26`), falling back to
+            // a compact trailing icon when the full status word would crowd out identity.
+            let (mut left, trailing) = if inner.width >= 26
+                && !identity_tag.is_empty()
+                && Span::raw(&with_id).width() + 1 + full_w <= usize::from(inner.width)
+            {
+                (with_id, full_trailing)
+            } else if inner.width >= 26
+                && !identity_tag.is_empty()
+                && Span::raw(&with_id).width() + 1 + compact_w <= usize::from(inner.width)
+            {
+                (with_id, compact_trailing)
             } else {
-                let mut text = format!("{name}{identity_tag}");
-                for tag in [unseen_tag.to_string(), format!(" [{activity}]"), loc] {
-                    if Span::raw(&text).width() + tag.len() <= usize::from(inner.width) {
-                        text.push_str(&tag);
-                    }
-                }
-                text
+                (base_left, full_trailing)
             };
-            let style = if entry.is_focused {
+            let trailing_w = Span::raw(&trailing).width();
+            let room = usize::from(inner.width).saturating_sub(trailing_w + 1);
+            if inner.width >= 26
+                && !loc.is_empty()
+                && Span::raw(&left).width() + Span::raw(&loc).width() <= room
+            {
+                left.push_str(&loc);
+            }
+            let left_fit = fit_label(&left, room as u16);
+            let pad =
+                usize::from(inner.width).saturating_sub(Span::raw(&left_fit).width() + trailing_w);
+
+            let row_style = if entry.is_focused {
                 if ascii {
                     Style::default().add_modifier(Modifier::REVERSED)
                 } else {
@@ -1507,6 +1721,13 @@ fn render_agents_panel(
                         .fg(palette.selection_fg)
                         .add_modifier(Modifier::BOLD)
                 }
+            } else if entry.snoozed && !ascii {
+                Style::default().fg(palette.border_inactive)
+            } else {
+                Style::default()
+            };
+            let status_style = if entry.is_focused {
+                row_style
             } else {
                 activity_style(entry.activity, ascii, palette)
             };
@@ -1516,10 +1737,11 @@ fn render_agents_panel(
                     action: HitAction::FocusAgent(entry.session),
                 });
             }
-            lines.push(Line::from(Span::styled(
-                fit_label(&text, inner.width),
-                style,
-            )));
+            lines.push(Line::from(vec![
+                Span::styled(left_fit, row_style),
+                Span::styled(" ".repeat(pad), row_style),
+                Span::styled(trailing, status_style),
+            ]));
         }
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -2920,12 +3142,14 @@ fn render_changes_modal_body(
                 } else {
                     item.section.short_tag()
                 };
-                let row_text = format!(
-                    " {marker}[{}] {:<9} {}{bin_tag}",
-                    item.status_letter,
-                    tag,
-                    item.display_path()
-                );
+                // Contract `00` Rule 9: file path on the left, change status trailing on the right.
+                let left_raw = format!(" {marker} {}{bin_tag}", item.display_path());
+                let trailing = format!("{tag} [{}]", item.status_letter);
+                let trailing_w = Span::raw(&trailing).width();
+                let left_room = usize::from(list_area.width).saturating_sub(trailing_w + 1);
+                let left_fit = fit_label(&left_raw, left_room as u16);
+                let pad = usize::from(list_area.width)
+                    .saturating_sub(Span::raw(&left_fit).width() + trailing_w);
                 let st = if selected {
                     if ascii {
                         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -2944,7 +3168,11 @@ fn render_changes_modal_body(
                     rect: Rect::new(list_area.x, list_area.y + row_y, list_area.width, 1),
                     action: HitAction::SelectChangeIndex(flat_idx),
                 });
-                list_lines.push(Line::from(Span::styled(row_text, st)));
+                list_lines.push(Line::from(vec![
+                    Span::styled(left_fit, st),
+                    Span::styled(" ".repeat(pad), st),
+                    Span::styled(trailing, st),
+                ]));
                 row_y += 1;
                 flat_idx += 1;
             }
@@ -3162,7 +3390,7 @@ fn render_tasks_modal_body(
 ) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     let hdr = format!(
-        " {:<3} {:<7} {:<16} {:<6} {:<8} {:<7} {:<2} ACTION",
+        " {:<3} {:<7} {:<16} {:<6} {:<8} {:<9} {:<2} ACTION",
         "SID", "PID", "AGENT/ROLE", "LOC", "RAM", "STATE", "LK"
     );
     lines.push(Line::from(Span::styled(
@@ -3200,14 +3428,16 @@ fn render_tasks_modal_body(
         } else {
             "RW"
         };
+        let eff_activity = state.sidebar.effective_activity(s.id, s.activity);
+        let state_cell = format!("{} {}", eff_activity.label(), eff_activity.icon(ascii));
         let row_prefix = format!(
-            "{marker}{:<3} {:<7} {:<16} {:<6} {:<8} {:<7} {:<2} ",
+            "{marker}{:<3} {:<7} {:<16} {:<6} {:<8} {:<9} {:<2} ",
             s.id,
             pid,
             truncate_chars(&who, 16),
             truncate_chars(&loc, 6),
             truncate_chars(&ram, 8),
-            truncate_chars(s.activity.label(), 7),
+            truncate_chars(&state_cell, 9),
             lock
         );
         let focus_lbl = "[Focus]";

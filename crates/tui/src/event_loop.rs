@@ -90,16 +90,33 @@ impl UiWakeup {
     }
 
     /// Block until terminal input arrives, a background worker calls `wake()`, or `timeout` elapses.
+    ///
+    /// Uses OS `poll(2)` directly instead of `crossterm::event::poll(Duration::ZERO)` so an
+    /// in-flight multi-byte escape sequence (such as `F9` `\x1b[20~`) is never read with a 0 ms
+    /// timeout and split into `Esc` under heavy load.
     pub fn wait_for_input_or_wake(&self, timeout: Duration) -> io::Result<WakeResult> {
-        if crossterm::event::poll(Duration::ZERO)? {
-            return Ok(WakeResult::Terminal);
-        }
         if self.pending.load(Ordering::Acquire) {
             self.clear();
             return Ok(WakeResult::Wakeup);
         }
         if timeout.is_zero() {
-            return Ok(WakeResult::Timeout);
+            return match poimen_local::wakeup::poll_stdin_and_wakeup(
+                self.reader.as_raw_fd(),
+                Duration::ZERO,
+            )? {
+                poimen_local::wakeup::PollWake::StdinReady { woke } => {
+                    if woke {
+                        self.clear();
+                    }
+                    Ok(WakeResult::Terminal)
+                }
+                poimen_local::wakeup::PollWake::WakeOnly => {
+                    self.clear();
+                    Ok(WakeResult::Wakeup)
+                }
+                poimen_local::wakeup::PollWake::Timeout
+                | poimen_local::wakeup::PollWake::NotTty => Ok(WakeResult::Timeout),
+            };
         }
 
         match poimen_local::wakeup::poll_stdin_and_wakeup(self.reader.as_raw_fd(), timeout)? {

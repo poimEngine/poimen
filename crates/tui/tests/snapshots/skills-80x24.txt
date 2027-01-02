@@ -18,7 +18,7 @@
 | |  [role]   skill-20             (user    ) Example 20                     | |
 +-|  [role]   skill-21             (user    ) Example 21                     | |
 + |  [role]   skill-22             (user    ) Example 22                     | |
-|*|> [role]   skill-23             (user    ) Example 23                     | |
+|c|> [role]   skill-23             (user    ) Example 23                     | |
 +-+--------------------------------------------------------------------------+-+
  All PTYs  |  Sessions 1  |  PIDs 1  |  RAM 12.0 MiB
  NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]

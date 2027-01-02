@@ -6,7 +6,9 @@
 use super::calls::FanoutUpdate;
 use super::lines;
 use crate::chat::text::{fit, line};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use poimen_config::accounts::{accounts_file, chat_provider, load_accounts};
 use poimen_protocol::v2::Uuid;
 use poimen_protocol::v2::fanout::{AttemptSpec, DiscardItem, FanoutInfo, FanoutState, short_id};
@@ -16,6 +18,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -104,6 +107,8 @@ pub struct FanoutStudio {
     /// `(provider, alias)` of each active registered account.
     accounts: Vec<(String, String)>,
     roles: Vec<String>,
+    last_body_area: Cell<Rect>,
+    last_skip: Cell<usize>,
 }
 
 impl FanoutStudio {
@@ -132,6 +137,8 @@ impl FanoutStudio {
             vendors,
             accounts,
             roles,
+            last_body_area: Cell::new(Rect::default()),
+            last_skip: Cell::new(0),
         }
     }
 
@@ -278,6 +285,7 @@ impl FanoutStudio {
     pub fn handle_event(&mut self, event: &Event) -> FanoutEffect {
         match event {
             Event::Key(key) => self.handle_key(*key),
+            Event::Mouse(mouse) => self.handle_mouse(*mouse),
             Event::Paste(text) if self.screen == Screen::Form => {
                 match self.field {
                     Field::Task => self.task.push_str(text),
@@ -288,6 +296,128 @@ impl FanoutStudio {
             }
             _ => FanoutEffect::Stay,
         }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> FanoutEffect {
+        if self.help {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.help = false;
+            }
+            return FanoutEffect::Stay;
+        }
+        if let Some(ask) = self.ask.as_mut() {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    ask.top = (ask.top + 1).min(ask.text.len().saturating_sub(1));
+                }
+                MouseEventKind::ScrollUp => {
+                    ask.top = ask.top.saturating_sub(1);
+                }
+                _ => {}
+            }
+            return FanoutEffect::Stay;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => match self.screen {
+                Screen::List => {
+                    self.selected = (self.selected + 1).min(self.fanouts.len().saturating_sub(1));
+                }
+                Screen::Compare => {
+                    let count = self.shown().map_or(0, |f| f.attempts.len());
+                    self.attempt = (self.attempt + 1).min(count.saturating_sub(1));
+                }
+                Screen::Form => {
+                    self.field = match self.field {
+                        Field::Task => Field::Attempt(0),
+                        Field::Attempt(i) if i + 1 < self.rows.len() => Field::Attempt(i + 1),
+                        Field::Attempt(_) => Field::Checks,
+                        Field::Checks => Field::Start,
+                        Field::Start => Field::Start,
+                    };
+                }
+            },
+            MouseEventKind::ScrollUp => match self.screen {
+                Screen::List => {
+                    self.selected = self.selected.saturating_sub(1);
+                }
+                Screen::Compare => {
+                    self.attempt = self.attempt.saturating_sub(1);
+                }
+                Screen::Form => {
+                    self.field = match self.field {
+                        Field::Task => Field::Task,
+                        Field::Attempt(0) => Field::Task,
+                        Field::Attempt(i) => Field::Attempt(i - 1),
+                        Field::Checks => Field::Attempt(self.rows.len().saturating_sub(1)),
+                        Field::Start => Field::Checks,
+                    };
+                }
+            },
+            MouseEventKind::Down(MouseButton::Left) => {
+                let body = self.last_body_area.get();
+                if body.width > 0
+                    && body.height > 0
+                    && mouse.column >= body.x
+                    && mouse.column < body.x.saturating_add(body.width)
+                    && mouse.row >= body.y
+                    && mouse.row < body.y.saturating_add(body.height)
+                {
+                    let line_idx = self.last_skip.get() + (mouse.row - body.y) as usize;
+                    match self.screen {
+                        Screen::List => {
+                            // Row 0 is the column header (`id state n task`).
+                            if line_idx >= 1 {
+                                let idx = line_idx - 1;
+                                if idx < self.fanouts.len() {
+                                    if self.selected == idx {
+                                        let info = self.fanouts[idx].clone();
+                                        self.show(info);
+                                        return FanoutEffect::Refresh;
+                                    }
+                                    self.selected = idx;
+                                }
+                            }
+                        }
+                        Screen::Compare => {
+                            // Rows 0..2 are task summary and table header; attempt rows start at 2.
+                            if line_idx >= 2 {
+                                let idx = line_idx - 2;
+                                if let Some(info) = self.shown()
+                                    && idx < info.attempts.len()
+                                {
+                                    if self.attempt == idx {
+                                        let attempt = &info.attempts[idx];
+                                        return match attempt.thread {
+                                            Some(thread) => FanoutEffect::OpenChat(thread),
+                                            None => self.say(format!(
+                                                "Attempt {} has no thread yet.",
+                                                attempt.index
+                                            )),
+                                        };
+                                    }
+                                    self.attempt = idx;
+                                }
+                            }
+                        }
+                        Screen::Form => {
+                            let n = self.rows.len();
+                            if line_idx == 0 {
+                                self.field = Field::Task;
+                            } else if line_idx >= 2 && line_idx < 2 + n {
+                                self.field = Field::Attempt(line_idx - 2);
+                            } else if line_idx == 2 + n {
+                                self.field = Field::Checks;
+                            } else if line_idx == 3 + n {
+                                self.field = Field::Start;
+                                return self.submit();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        FanoutEffect::Stay
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> FanoutEffect {
@@ -614,6 +744,9 @@ impl FanoutStudio {
         let room = usize::from(inner.height).saturating_sub(2);
         // Keep the selected row on the screen.
         let skip = selected.map_or(0, |s| (s + 1).saturating_sub(room));
+        self.last_body_area
+            .set(Rect::new(inner.x, inner.y, inner.width, room as u16));
+        self.last_skip.set(skip);
         let reversed = Style::default().add_modifier(Modifier::REVERSED);
         let mut out: Vec<Line> = body
             .drain(..)
@@ -1113,5 +1246,56 @@ mod tests {
         assert!(screens[0].contains("Enter open in :chat  d diff  p pick"));
         assert!(screens[1].contains("X        discard every attempt not picked"));
         assert!(screens[3].contains("[ Start ]"));
+    }
+
+    #[test]
+    fn mouse_click_and_wheel_navigate_list_compare_and_form() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut studio = FanoutStudio::new(vec!["claude".into(), "codex".into()], vec![], vec![]);
+        let f1 = info();
+        let mut f2 = info();
+        f2.fanout = Uuid::now_v7();
+        let expected_thread = f1.attempts[1].thread.unwrap();
+        studio.apply(FanoutUpdate::Listed(Ok(vec![f1, f2])));
+        terminal.draw(|f| studio.render(f, f.area(), true)).unwrap();
+
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        // Wheel down moves selection in List to row 1; click row 0 selects it; second click compares.
+        assert_eq!(
+            studio.handle_event(&mouse(MouseEventKind::ScrollDown, 10, 3)),
+            FanoutEffect::Stay
+        );
+        assert_eq!(studio.selected, 1);
+        assert_eq!(
+            studio.handle_event(&mouse(MouseEventKind::Down(MouseButton::Left), 10, 2)),
+            FanoutEffect::Stay
+        );
+        assert_eq!(studio.selected, 0);
+        assert_eq!(
+            studio.handle_event(&mouse(MouseEventKind::Down(MouseButton::Left), 10, 2)),
+            FanoutEffect::Refresh
+        );
+        assert_eq!(studio.screen, Screen::Compare);
+
+        // In Compare, click attempt row 2 (index 1, screen row = border(1) + header(2) + 1 = 4).
+        terminal.draw(|f| studio.render(f, f.area(), true)).unwrap();
+        assert_eq!(
+            studio.handle_event(&mouse(MouseEventKind::Down(MouseButton::Left), 10, 4)),
+            FanoutEffect::Stay
+        );
+        assert_eq!(studio.attempt, 1);
+        assert_eq!(
+            studio.handle_event(&mouse(MouseEventKind::Down(MouseButton::Left), 10, 4)),
+            FanoutEffect::OpenChat(expected_thread)
+        );
     }
 }

@@ -47,6 +47,14 @@ pub enum Action {
         name: String,
     },
     ToggleSidebar,
+    SidebarToggleSettle,
+    SidebarToggleSnooze,
+    SidebarCyclePresentation,
+    SidebarSetPresentation(crate::workspace_tree::SidebarPresentation),
+    SidebarCycleGrouping,
+    SidebarToggleHideSettled,
+    SidebarToggleHideSnoozed,
+    SidebarCycleHostFilter,
     NewSession,
     NewWorkspace,
     NewTab,
@@ -465,6 +473,28 @@ impl InputRouter {
             return self.handle_leader_key(key);
         }
 
+        // Contract `02 §3.2`: Ctrl+1 / Ctrl+2 / Ctrl+3 switch Sidebar presentation in NAV.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('1') => {
+                    return Action::SidebarSetPresentation(
+                        crate::workspace_tree::SidebarPresentation::AllProjects,
+                    );
+                }
+                KeyCode::Char('2') => {
+                    return Action::SidebarSetPresentation(
+                        crate::workspace_tree::SidebarPresentation::SingleProject,
+                    );
+                }
+                KeyCode::Char('3') => {
+                    return Action::SidebarSetPresentation(
+                        crate::workspace_tree::SidebarPresentation::ProjectRail,
+                    );
+                }
+                _ => {}
+            }
+        }
+
         // Case-sensitive Neo-tree & LazyVim shortcuts checked before case-insensitive keymap matches.
         match key.code {
             KeyCode::Char(' ') => {
@@ -480,6 +510,13 @@ impl InputRouter {
                 self.focus = FocusMode::Filter;
                 return Action::OpenFilter;
             }
+            KeyCode::Char('s') => return Action::SidebarToggleSettle,
+            KeyCode::Char('Z') => return Action::SidebarToggleSnooze,
+            KeyCode::Char('v') => return Action::SidebarCyclePresentation,
+            KeyCode::Char('g') => return Action::SidebarCycleGrouping,
+            KeyCode::Char('f') => return Action::SidebarToggleHideSettled,
+            KeyCode::Char('F') => return Action::SidebarToggleHideSnoozed,
+            KeyCode::Char('O') => return Action::SidebarCycleHostFilter,
             KeyCode::Char('W') => return Action::NewWorkspace,
             KeyCode::Char('R') => return Action::OpenRolesOverlay,
             KeyCode::Char('S') => return Action::OpenSkillsOverlay,

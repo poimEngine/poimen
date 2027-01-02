@@ -203,6 +203,7 @@ fn hosts() -> ViewState {
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: builtin_patterns().values().cloned().collect(),
     }
 }

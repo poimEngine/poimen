@@ -13,7 +13,7 @@
 pub mod diagram;
 pub mod forms;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use diagram::{RenderedDiagram, render_diagram, render_tree};
 use forms::{FormAction, FormField, FormKind, NEW_ROLE_OPTION, StudioForm};
 use poimen_config::patterns::{
@@ -26,6 +26,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -138,6 +139,10 @@ pub struct PatternsStudio {
     pub backlog_tasks: Vec<BacklogTaskChoice>,
     pub node_states: BTreeMap<String, String>,
     pub notice: String,
+    last_outer_area: Cell<Rect>,
+    last_gallery_area: Cell<Rect>,
+    last_gallery_offset: Cell<usize>,
+    last_canvas_area: Cell<Rect>,
 }
 
 impl PatternsStudio {
@@ -161,6 +166,10 @@ impl PatternsStudio {
             backlog_tasks: Vec::new(),
             node_states: BTreeMap::new(),
             notice: String::new(),
+            last_outer_area: Cell::new(Rect::default()),
+            last_gallery_area: Cell::new(Rect::default()),
+            last_gallery_offset: Cell::new(0),
+            last_canvas_area: Cell::new(Rect::default()),
         };
         studio.reload_patterns(None)?;
         Ok(studio)
@@ -276,6 +285,105 @@ impl PatternsStudio {
             role_field.value = role_name;
         }
         self.recompute_diagnostics();
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> StudioEffect {
+        if self.form.is_some() {
+            return StudioEffect::Stay;
+        }
+        let in_rect = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && mouse.column >= r.x
+                && mouse.column < r.x.saturating_add(r.width)
+                && mouse.row >= r.y
+                && mouse.row < r.y.saturating_add(r.height)
+        };
+        let gallery = self.last_gallery_area.get();
+        let canvas = self.last_canvas_area.get();
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if in_rect(canvas) {
+                    self.focus = StudioFocus::Canvas;
+                    self.scroll_y = self.scroll_y.saturating_add(2);
+                } else {
+                    let count = self.filtered_indices().len();
+                    if self.selected_pattern + 1 < count {
+                        self.selected_pattern += 1;
+                        self.selected_node = 0;
+                        self.scroll_y = 0;
+                        self.connect_source = None;
+                        self.recompute_diagnostics();
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if in_rect(canvas) {
+                    self.focus = StudioFocus::Canvas;
+                    self.scroll_y = self.scroll_y.saturating_sub(2);
+                } else if self.selected_pattern > 0 {
+                    self.selected_pattern -= 1;
+                    self.selected_node = 0;
+                    self.scroll_y = 0;
+                    self.connect_source = None;
+                    self.recompute_diagnostics();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let outer = self.last_outer_area.get();
+                if outer.width > 0 && mouse.row == outer.y {
+                    let title = format!(
+                        " Patterns Studio [{}] {} | v:view t:tree m:TOML g:guide | Esc:close ",
+                        self.view.label(),
+                        if self.dirty { "*UNSAVED*" } else { "" }
+                    );
+                    let rel_x = usize::from(mouse.column.saturating_sub(outer.x.saturating_add(1)));
+                    if let Some(pos) = title.find("Esc:close")
+                        && rel_x >= pos
+                        && rel_x < pos + "Esc:close".len()
+                    {
+                        return StudioEffect::Close;
+                    }
+                    let views = [
+                        ("v:view", None),
+                        ("t:tree", Some(CanvasView::Tree)),
+                        ("m:TOML", Some(CanvasView::Toml)),
+                        ("g:guide", Some(CanvasView::Guide)),
+                    ];
+                    for (needle, target) in views {
+                        if let Some(pos) = title.find(needle)
+                            && rel_x >= pos
+                            && rel_x < pos + needle.len()
+                        {
+                            self.view = target.unwrap_or_else(|| self.view.next());
+                            self.scroll_y = 0;
+                            return StudioEffect::Stay;
+                        }
+                    }
+                }
+                if in_rect(gallery) {
+                    self.focus = StudioFocus::Gallery;
+                    let idx = self.last_gallery_offset.get() + (mouse.row - gallery.y) as usize;
+                    let count = self.filtered_indices().len();
+                    if idx < count {
+                        self.selected_pattern = idx;
+                        self.selected_node = 0;
+                        self.scroll_y = 0;
+                        self.connect_source = None;
+                        self.recompute_diagnostics();
+                    }
+                } else if in_rect(canvas) {
+                    self.focus = StudioFocus::Canvas;
+                }
+            }
+            _ => {}
+        }
+        StudioEffect::Stay
+    }
+
+    /// Whether top-level overlay switch shortcuts (`R`, `S`, `M`, `T`, `G`, `?`) can jump away cleanly.
+    pub fn accepts_nav_switch(&self) -> bool {
+        self.form.is_none()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> StudioEffect {
@@ -1147,6 +1255,9 @@ impl PatternsStudio {
 
     /// Render the complete Patterns Studio into `area` (works cleanly at 80×24 and 140×40, Unicode & ASCII).
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, ascii: bool) {
+        self.last_outer_area.set(area);
+        self.last_gallery_area.set(Rect::default());
+        self.last_canvas_area.set(Rect::default());
         let border_set = box_border(ascii);
         let accent = if ascii {
             Style::default().add_modifier(Modifier::BOLD)
@@ -1234,6 +1345,7 @@ impl PatternsStudio {
             })
             .title(title);
         let inner = block.inner(area);
+        self.last_canvas_area.set(inner);
         frame.render_widget(block, area);
 
         let indices = self.filtered_indices();
@@ -1243,6 +1355,8 @@ impl PatternsStudio {
         } else {
             0
         };
+        self.last_gallery_area.set(inner);
+        self.last_gallery_offset.set(offset);
         let mut lines = Vec::new();
         for (pos, &real_idx) in indices.iter().enumerate().skip(offset).take(vis_h) {
             let p = &self.patterns[real_idx];
@@ -1295,6 +1409,7 @@ impl PatternsStudio {
             })
             .title(title);
         let inner = block.inner(area);
+        self.last_canvas_area.set(inner);
         frame.render_widget(block, area);
 
         let vis_h = inner.height as usize;
