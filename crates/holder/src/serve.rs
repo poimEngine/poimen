@@ -199,7 +199,15 @@ pub fn serve_with_history(
 /// Run an agent on pipes instead of a PTY and keep what it sends in `journal`,
 /// a private directory outside the runtime directory, which is often in memory.
 pub fn serve_frames(cfg: Config, journal: &std::path::Path) -> io::Result<()> {
-    serve_with_publisher(cfg, None, Some(journal), write_meta)
+    serve_frames_with_budget(cfg, journal, None)
+}
+
+pub fn serve_frames_with_budget(
+    cfg: Config,
+    journal: &std::path::Path,
+    buffer_bytes: Option<u64>,
+) -> io::Result<()> {
+    serve_with_publisher(cfg, None, Some((journal, buffer_bytes)), write_meta)
 }
 
 /// Read until the end, a shutdown or, once `ended`, until nothing is left.
@@ -259,7 +267,7 @@ fn drain_info(end: Result<PumpEnd, mpsc::RecvTimeoutError>, bytes_after_exit: u6
 fn serve_with_publisher(
     cfg: Config,
     store: Option<Box<dyn poimen_local::history::HistoryStore>>,
-    journal: Option<&std::path::Path>,
+    journal: Option<(&std::path::Path, Option<u64>)>,
     publish: impl FnOnce(&mut poimen_local::RuntimeFile, &Config, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if fit_geometry(cfg.size.rows, cfg.size.cols) != (cfg.size.rows, cfg.size.cols) {
@@ -291,7 +299,9 @@ fn serve_with_publisher(
         let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     }
 
-    let frames = journal.map(frames::Frames::create).transpose()?;
+    let frames = journal
+        .map(|(dir, bytes)| frames::Frames::create(dir, bytes))
+        .transpose()?;
     // Reader, writer and, without a terminal, the agent's own log.
     let (pty, reader, input, log): (Pty, Box<dyn Read + Send>, Input, _) = if frames.is_some() {
         let (pty, pipes) = Pty::spawn_piped(
@@ -940,7 +950,7 @@ fn metadata_collision_after_spawn_reaps_the_child_and_preserves_the_new_file() {
     let cfg = Config {
         session: SessionId::new(1),
         dir: dir.clone(),
-        program: "/bin/sleep".into(),
+        program: "sleep".into(),
         args: vec!["10".into()],
         cwd: None,
         size: Size { rows: 24, cols: 80 },

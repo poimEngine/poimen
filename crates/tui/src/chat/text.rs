@@ -19,11 +19,11 @@ pub(super) fn clean(text: &str) -> String {
 }
 
 /// The same in one line.
-pub(super) fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     clean(text).replace('\n', " ")
 }
 
-pub(super) fn width(text: &str) -> usize {
+pub(crate) fn width(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
@@ -32,7 +32,7 @@ pub(super) fn width(text: &str) -> usize {
 }
 
 /// The part that fits, with a mark if there is more.
-pub(super) fn fit(text: &str, most: usize) -> String {
+pub(crate) fn fit(text: &str, most: usize) -> String {
     if width(text) <= most {
         return text.into();
     }

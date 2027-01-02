@@ -1,10 +1,12 @@
 //! Keyboard-first interactive TUI workspace for Poimen (`ratatui` + `crossterm`).
 
+pub mod accounts_studio;
 pub mod activity;
 mod backend;
 pub mod capacity;
 mod chat;
 pub mod commands;
+pub mod fanout;
 pub mod focus;
 pub mod git_changes;
 pub mod layout;

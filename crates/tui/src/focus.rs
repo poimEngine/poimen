@@ -67,6 +67,8 @@ pub enum Action {
     OpenBacklogOverlay,
     OpenRunsOverlay,
     OpenEventsOverlay,
+    OpenAccountsOverlay,
+    OpenFanout,
     OpenChat,
     OpenHelpOverlay,
     EnterHistory,

@@ -1,4 +1,277 @@
 {
+  "account_quota": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 69,
+      "operation": {
+        "method": "account_quota",
+        "principal": "untrusted",
+        "provider": "claude",
+        "refresh": false
+      }
+    },
+    "rejection": {
+      "id": 69,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 69,
+      "operation": {
+        "method": "account_quota",
+        "provider": "claude",
+        "refresh": false
+      }
+    },
+    "response": {
+      "id": 69,
+      "result": {
+        "accounts": [
+          {
+            "account_id": "acct-work",
+            "age_secs": 12,
+            "alias": "work",
+            "credits": [
+              {
+                "id": "prepaid",
+                "observed_at_ms": 1800000000000,
+                "remaining": 450.0,
+                "source": "provider_cli",
+                "total": 500.0,
+                "unit": "credits"
+              }
+            ],
+            "identity_fingerprint": "fp-work",
+            "limits": [
+              {
+                "age_secs": 12,
+                "exhausted": false,
+                "id": "5h",
+                "measurement": {
+                  "remaining": 68.0,
+                  "remaining_pct": 68.0,
+                  "state": {
+                    "kind": "known"
+                  },
+                  "total": 100.0,
+                  "used": 32.0,
+                  "used_pct": 32.0
+                },
+                "model_group": "all",
+                "models": [
+                  "sonnet",
+                  "opus"
+                ],
+                "observed_at_ms": 1800000000000,
+                "source": "provider_cli",
+                "unit": "percent",
+                "window": {
+                  "duration_secs": 18000,
+                  "ends_at_ms": 1800000000000,
+                  "kind": "rolling",
+                  "label": "5h",
+                  "resets_at_ms": 1800006000000,
+                  "starts_at_ms": 1799982000000
+                }
+              },
+              {
+                "age_secs": 12,
+                "exhausted": false,
+                "id": "7d",
+                "measurement": {
+                  "remaining_pct": 100.0,
+                  "state": {
+                    "kind": "known"
+                  },
+                  "used_pct": 0.0
+                },
+                "observed_at_ms": 1800000000000,
+                "source": "provider_cli",
+                "unit": "percent",
+                "window": {
+                  "duration_secs": 604800,
+                  "kind": "fixed",
+                  "label": "weekly",
+                  "resets_at_ms": 1800259200000
+                }
+              }
+            ],
+            "observed_at_ms": 1800000000000,
+            "provider": "claude",
+            "spend": [
+              {
+                "currency": "USD",
+                "ends_at_ms": 1801440000000,
+                "id": "monthly_usd",
+                "limit": 100.0,
+                "observed_at_ms": 1800000000000,
+                "period": "monthly",
+                "source": "provider_cli",
+                "spent": 12.5,
+                "starts_at_ms": 1798761600000
+              }
+            ],
+            "stale": false,
+            "status": "ok"
+          },
+          {
+            "account_id": "acct-empty",
+            "alias": "empty",
+            "provider": "claude",
+            "stale": false,
+            "status": "no_data"
+          }
+        ],
+        "type": "account_quota"
+      }
+    }
+  },
+  "account_quota_history_clear": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 71,
+      "operation": {
+        "account": "work",
+        "method": "account_quota_history_clear",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 71,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 71,
+      "operation": {
+        "account": "work",
+        "method": "account_quota_history_clear"
+      }
+    },
+    "response": {
+      "id": 71,
+      "result": {
+        "deleted": 4,
+        "type": "account_quota_history_cleared"
+      }
+    }
+  },
+  "account_usage_history": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 70,
+      "operation": {
+        "account": "work",
+        "as_of_ms": 1800000000000,
+        "group_by": "hour",
+        "method": "account_usage_history",
+        "principal": "untrusted",
+        "provider": "claude",
+        "range": "day",
+        "tz_offset_mins": 60
+      }
+    },
+    "rejection": {
+      "id": 70,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 70,
+      "operation": {
+        "account": "work",
+        "as_of_ms": 1800000000000,
+        "group_by": "hour",
+        "method": "account_usage_history",
+        "provider": "claude",
+        "range": "day",
+        "tz_offset_mins": 60
+      }
+    },
+    "response": {
+      "id": 70,
+      "result": {
+        "history": {
+          "accounts": [
+            {
+              "account_id": "acct-work",
+              "alias": "work",
+              "buckets": [
+                {
+                  "end_ms": 1800000000000,
+                  "has_local_activity": true,
+                  "has_quota_sample": true,
+                  "label": "2027-01-15 09:00",
+                  "local_activity": [
+                    {
+                      "cost": "0.3",
+                      "currency": "USD",
+                      "input_tokens": 1200,
+                      "model": "sonnet",
+                      "origin": "observed_by_poimen",
+                      "output_tokens": 400,
+                      "session_cost_basis": "provider_session",
+                      "total_tokens": 1600,
+                      "turns": 3
+                    }
+                  ],
+                  "missing_data": false,
+                  "quota_closing": [
+                    {
+                      "exhausted": false,
+                      "limit_id": "5h",
+                      "models": [
+                        "sonnet"
+                      ],
+                      "observed_at_ms": 1799999900000,
+                      "plan_changed_in_bucket": false,
+                      "remaining_pct": 40.0,
+                      "reset_in_bucket": false,
+                      "resets_at_ms": 1800014400000,
+                      "source": "provider_cli",
+                      "used_pct": 60.0,
+                      "window_duration_secs": 18000,
+                      "window_kind": "rolling",
+                      "window_label": "5h"
+                    }
+                  ],
+                  "start_ms": 1799996400000
+                }
+              ],
+              "coverage": {
+                "buckets_with_local_activity": 1,
+                "buckets_with_quota_samples": 2,
+                "complete": true,
+                "missing_buckets": 0,
+                "total_buckets": 2
+              },
+              "provider": "claude"
+            }
+          ],
+          "end_ms": 1800054000000,
+          "group_by": "hour",
+          "range": "day",
+          "range_kind": "calendar_day",
+          "start_ms": 1799967600000,
+          "timezone_label": "UTC+01:00",
+          "tz_offset_mins": 60
+        },
+        "type": "account_usage_history"
+      }
+    }
+  },
   "apply": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -497,6 +770,420 @@
       }
     }
   },
+  "fanout_cancel": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 78,
+      "operation": {
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_cancel",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 78,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 78,
+      "operation": {
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_cancel"
+      }
+    },
+    "response": {
+      "id": 78,
+      "result": {
+        "fanout": {
+          "attempts": [
+            {
+              "added": 0,
+              "branch": "fanout-1",
+              "checks": "none",
+              "checks_exit": null,
+              "cost_micros": null,
+              "files": 0,
+              "finished_ms": null,
+              "index": 1,
+              "reason": "",
+              "removed": 0,
+              "spec": {
+                "vendor": "claude"
+              },
+              "started_ms": 1800000000000,
+              "state": "running",
+              "thread": "01990402-0000-7000-8000-000000000029",
+              "tokens": null,
+              "worktree": "/repo-worktrees/fanout-1"
+            }
+          ],
+          "base_branch": "main",
+          "base_rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "checks": [
+            "cargo",
+            "test"
+          ],
+          "created_ms": 1800000000000,
+          "fanout": "01990402-0000-7000-8000-000000000028",
+          "pull_request": null,
+          "state": "running",
+          "task": "add retry to fetch",
+          "winner": null,
+          "workspace": "w1"
+        },
+        "type": "fanout"
+      }
+    }
+  },
+  "fanout_discard": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 80,
+      "operation": {
+        "attempts": [],
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_discard",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 80,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 80,
+      "operation": {
+        "attempts": [],
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_discard"
+      }
+    },
+    "response": {
+      "id": 80,
+      "result": {
+        "confirm": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "items": [
+          {
+            "branch": "fanout-2",
+            "dirty": true,
+            "index": 2,
+            "missing": false,
+            "unmerged": true,
+            "worktree": "/repo-worktrees/fanout-2"
+          }
+        ],
+        "type": "fanout_discard_preview"
+      }
+    }
+  },
+  "fanout_get": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 76,
+      "operation": {
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_get",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 76,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 76,
+      "operation": {
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_get"
+      }
+    },
+    "response": {
+      "id": 76,
+      "result": {
+        "fanout": {
+          "attempts": [
+            {
+              "added": 0,
+              "branch": "fanout-1",
+              "checks": "none",
+              "checks_exit": null,
+              "cost_micros": null,
+              "files": 0,
+              "finished_ms": null,
+              "index": 1,
+              "reason": "",
+              "removed": 0,
+              "spec": {
+                "vendor": "claude"
+              },
+              "started_ms": 1800000000000,
+              "state": "running",
+              "thread": "01990402-0000-7000-8000-000000000029",
+              "tokens": null,
+              "worktree": "/repo-worktrees/fanout-1"
+            }
+          ],
+          "base_branch": "main",
+          "base_rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "checks": [
+            "cargo",
+            "test"
+          ],
+          "created_ms": 1800000000000,
+          "fanout": "01990402-0000-7000-8000-000000000028",
+          "pull_request": null,
+          "state": "running",
+          "task": "add retry to fetch",
+          "winner": null,
+          "workspace": "w1"
+        },
+        "type": "fanout"
+      }
+    }
+  },
+  "fanout_list": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 77,
+      "operation": {
+        "method": "fanout_list",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 77,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 77,
+      "operation": {
+        "method": "fanout_list",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 77,
+      "result": {
+        "fanouts": [
+          {
+            "attempts": [
+              {
+                "added": 0,
+                "branch": "fanout-1",
+                "checks": "none",
+                "checks_exit": null,
+                "cost_micros": null,
+                "files": 0,
+                "finished_ms": null,
+                "index": 1,
+                "reason": "",
+                "removed": 0,
+                "spec": {
+                  "vendor": "claude"
+                },
+                "started_ms": 1800000000000,
+                "state": "running",
+                "thread": "01990402-0000-7000-8000-000000000029",
+                "tokens": null,
+                "worktree": "/repo-worktrees/fanout-1"
+              }
+            ],
+            "base_branch": "main",
+            "base_rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "checks": [
+              "cargo",
+              "test"
+            ],
+            "created_ms": 1800000000000,
+            "fanout": "01990402-0000-7000-8000-000000000028",
+            "pull_request": null,
+            "state": "running",
+            "task": "add retry to fetch",
+            "winner": null,
+            "workspace": "w1"
+          }
+        ],
+        "type": "fanouts"
+      }
+    }
+  },
+  "fanout_pick": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 79,
+      "operation": {
+        "attempt": 1,
+        "draft": false,
+        "env": {},
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_pick",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 79,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 79,
+      "operation": {
+        "attempt": 1,
+        "draft": false,
+        "env": {},
+        "fanout": "01990402-0000-7000-8000-000000000028",
+        "method": "fanout_pick"
+      }
+    },
+    "response": {
+      "id": 79,
+      "result": {
+        "confirm": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "draft": {
+          "base": "main",
+          "branch": "fanout-1",
+          "commits": [],
+          "commits_total": 0,
+          "description": "add retry to fetch",
+          "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "github.com",
+          "links": [],
+          "remote": "origin",
+          "repository": "o/r",
+          "title": "add retry to fetch",
+          "uncommitted": true,
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worktree": "01990402-0000-7000-8000-00000000002a"
+        },
+        "type": "fanout_pick_preview"
+      }
+    }
+  },
+  "fanout_start": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 75,
+      "operation": {
+        "attempts": [
+          {
+            "vendor": "claude"
+          },
+          {
+            "vendor": "codex"
+          }
+        ],
+        "checks": [
+          "cargo",
+          "test"
+        ],
+        "cwd": "L3dvcmsvcmVwbw==",
+        "method": "fanout_start",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000028",
+        "task": "add retry to fetch",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 75,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 75,
+      "operation": {
+        "attempts": [
+          {
+            "vendor": "claude"
+          },
+          {
+            "vendor": "codex"
+          }
+        ],
+        "checks": [
+          "cargo",
+          "test"
+        ],
+        "cwd": "L3dvcmsvcmVwbw==",
+        "method": "fanout_start",
+        "request_id": "01990402-0000-7000-8000-000000000028",
+        "task": "add retry to fetch",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 75,
+      "result": {
+        "fanout": {
+          "attempts": [
+            {
+              "added": 0,
+              "branch": "fanout-1",
+              "checks": "none",
+              "checks_exit": null,
+              "cost_micros": null,
+              "files": 0,
+              "finished_ms": null,
+              "index": 1,
+              "reason": "",
+              "removed": 0,
+              "spec": {
+                "vendor": "claude"
+              },
+              "started_ms": 1800000000000,
+              "state": "running",
+              "thread": "01990402-0000-7000-8000-000000000029",
+              "tokens": null,
+              "worktree": "/repo-worktrees/fanout-1"
+            }
+          ],
+          "base_branch": "main",
+          "base_rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "checks": [
+            "cargo",
+            "test"
+          ],
+          "created_ms": 1800000000000,
+          "fanout": "01990402-0000-7000-8000-000000000028",
+          "pull_request": null,
+          "state": "running",
+          "task": "add retry to fetch",
+          "winner": null,
+          "workspace": "w1"
+        },
+        "type": "fanout"
+      }
+    }
+  },
   "files_find": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -716,6 +1403,65 @@
           "version": "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4"
         },
         "type": "files_saved"
+      }
+    }
+  },
+  "flow_library": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "command": {
+          "action": "list",
+          "cursor": null,
+          "deleted": false,
+          "limit": 8,
+          "query": ""
+        },
+        "method": "flow_library",
+        "principal": "untrusted",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 72,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "command": {
+          "action": "list",
+          "cursor": null,
+          "deleted": false,
+          "limit": 8,
+          "query": ""
+        },
+        "method": "flow_library",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 72,
+      "result": {
+        "result": {
+          "entries": [],
+          "next": null,
+          "result": "page",
+          "snapshot": 0
+        },
+        "type": "flow_library"
       }
     }
   },
@@ -1182,6 +1928,89 @@
           }
         },
         "type": "resources"
+      }
+    }
+  },
+  "native_accounts": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 73,
+      "operation": {
+        "account": "work",
+        "method": "native_accounts",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 73,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 73,
+      "operation": {
+        "account": "work",
+        "method": "native_accounts"
+      }
+    },
+    "response": {
+      "id": 73,
+      "result": {
+        "accounts": [
+          {
+            "alias": "work",
+            "backend": "codex-acp",
+            "billing": "subscription",
+            "features": [
+              "device_login"
+            ],
+            "id": "01990402-0000-7000-8000-000000000016",
+            "installed": true,
+            "provider": "codex"
+          }
+        ],
+        "type": "native_accounts"
+      }
+    }
+  },
+  "native_models": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 74,
+      "operation": {
+        "account": "work",
+        "method": "native_models",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 74,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 74,
+      "operation": {
+        "account": "work",
+        "method": "native_models"
+      }
+    },
+    "response": {
+      "id": 74,
+      "result": {
+        "account": "work",
+        "models": [
+          "example"
+        ],
+        "type": "native_models"
       }
     }
   },

@@ -20,6 +20,7 @@ pub struct PromptFile {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PromptError {
     NotReady,
+    BillingMismatch,
     ImageUnsupported,
     EmbeddedContextUnsupported,
     InvalidAttachment,
@@ -29,6 +30,9 @@ pub enum PromptError {
 impl std::fmt::Display for PromptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::BillingMismatch => {
+                "the provider profile must authenticate with the selected billing method"
+            }
             Self::NotReady => "the agent is not ready",
             Self::ImageUnsupported => "the agent does not accept images",
             Self::EmbeddedContextUnsupported => "the agent does not accept embedded files",
@@ -63,6 +67,9 @@ impl Acp {
     ) -> Result<String, PromptError> {
         if !self.ready() {
             return Err(PromptError::NotReady);
+        }
+        if self.billing.is_some() && !self.billing_confirmed {
+            return Err(PromptError::BillingMismatch);
         }
         let mut budget = max_bytes
             .checked_sub(message.len())

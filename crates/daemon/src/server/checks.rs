@@ -12,9 +12,9 @@ use std::process::{Command, Stdio};
 
 const DEFAULT_TIMEOUT_MS: u32 = 120_000;
 const MIN_TIMEOUT_MS: u32 = 1_000;
-const MAX_TIMEOUT_MS: u32 = 600_000;
+pub(super) const MAX_TIMEOUT_MS: u32 = 600_000;
 const DEFAULT_MAX_OUTPUT_BYTES: u32 = 16 * 1024;
-const MIN_MAX_OUTPUT_BYTES: u32 = 256;
+pub(super) const MIN_MAX_OUTPUT_BYTES: u32 = 256;
 const MAX_MAX_OUTPUT_BYTES: u32 = 64 * 1024;
 const MAX_COMMAND_ARGS: usize = 128;
 
@@ -90,14 +90,31 @@ pub(super) fn handle_agent(
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
         .clamp(MIN_MAX_OUTPUT_BYTES, MAX_MAX_OUTPUT_BYTES);
 
+    run(shared, &target_cwd, command, timeout, max_bytes).map_err(|e| {
+        (
+            ErrorCode::Internal,
+            format!("failed to launch run-checks: {e}"),
+        )
+    })
+}
+
+/// Run `command` in `cwd` through `poimen run-checks` and return its report.
+/// The timeout is capped at its maximum.
+pub(super) fn run(
+    shared: &Shared,
+    cwd: &Path,
+    command: Vec<String>,
+    timeout_ms: u32,
+    max_output_bytes: u32,
+) -> std::io::Result<Value> {
     let mut args = vec![
         "run-checks".to_string(),
         "--cwd".to_string(),
-        target_cwd.display().to_string(),
+        cwd.display().to_string(),
         "--timeout-ms".to_string(),
-        timeout.to_string(),
+        timeout_ms.min(MAX_TIMEOUT_MS).to_string(),
         "--max-output-bytes".to_string(),
-        max_bytes.to_string(),
+        max_output_bytes.to_string(),
         "--".to_string(),
     ];
     args.extend(command);
@@ -109,14 +126,7 @@ pub(super) fn handle_agent(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            (
-                ErrorCode::Internal,
-                format!("failed to launch run-checks: {e}"),
-            )
-        })?;
-
+        .output()?;
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let report = stdout_str
         .lines()
