@@ -6,6 +6,7 @@ mod backend;
 pub mod capacity;
 mod chat;
 pub mod commands;
+pub mod event_loop;
 pub mod fanout;
 pub mod focus;
 pub mod git_changes;

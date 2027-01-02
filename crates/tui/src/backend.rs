@@ -2,6 +2,7 @@
 
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, RenameLevel, parse_command};
+use crate::event_loop::{FrameScheduler, IDLE_TIMER_INTERVAL, UiWakeup, WakeResult, WakeupSender};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
     ChangesLoader, ChangesRequest, collect_worktree_changes, commit_worktree, flatten_change_items,
@@ -197,7 +198,11 @@ struct ActiveHolder {
 }
 
 impl ActiveHolder {
-    fn connect(runtime_dir: &Path, session: SessionId) -> Result<Self, String> {
+    fn connect(
+        runtime_dir: &Path,
+        session: SessionId,
+        wakeup: Option<WakeupSender>,
+    ) -> Result<Self, String> {
         let sock_path = session_dir(runtime_dir, session).join("holder.sock");
         let mut ctrl = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot connect to holder {session}: {e}"))?;
@@ -240,23 +245,30 @@ impl ActiveHolder {
                     Ok(HolderResponse {
                         body: HolderResponseBody::Output { .. },
                         ..
-                    }) => {
-                        if let Err(mpsc::TrySendError::Disconnected(_)) =
-                            tx.try_send(HolderSignal::Dirty)
-                        {
-                            break;
+                    }) => match tx.try_send(HolderSignal::Dirty) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
+                            if let Some(w) = &wakeup {
+                                w.wake();
+                            }
                         }
-                    }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     Ok(HolderResponse {
                         body: HolderResponseBody::Exited { .. },
                         ..
                     }) => {
                         let _ = tx.send(HolderSignal::Exited);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                     Ok(_) => {}
                     Err(_) => {
                         let _ = tx.send(HolderSignal::Disconnected);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                 }
@@ -662,6 +674,158 @@ fn default_shell() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "sh".to_string())
+}
+
+enum MetaCommand {
+    SyncGen(u64),
+    MarkSeen(SessionId),
+    Shutdown,
+}
+
+struct MetaSnapshot {
+    generation: u64,
+    sessions: Vec<SessionSummary>,
+    directory: Option<Directory>,
+    seen: BTreeMap<SessionId, u64>,
+    waits: Vec<WaitInfo>,
+}
+
+/// Runs periodic daemon metadata refreshes (`load_sessions`, `read_proc_table`, `load_waits`,
+/// `MarkSeen`) on a dedicated background thread so the UI render loop never stalls on socket or
+/// `/proc` I/O (#641).
+struct MetaPoller {
+    cmd_tx: mpsc::Sender<MetaCommand>,
+    snap_rx: Receiver<MetaSnapshot>,
+    generation: u64,
+}
+
+impl MetaPoller {
+    fn spawn(runtime_dir: PathBuf, wakeup: WakeupSender) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MetaCommand>();
+        let (snap_tx, snap_rx) = mpsc::channel::<MetaSnapshot>();
+        let _ = thread::Builder::new()
+            .name("poimen-tui-meta".into())
+            .spawn(move || {
+                let sock = socket_path(&runtime_dir);
+                let mut bg_daemon: Option<DaemonConn> = DaemonConn::connect(&sock).ok();
+                let mut cached_sessions: Vec<SessionSummary> = Vec::new();
+                let mut current_gen: u64 = 0;
+                let mut next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+
+                loop {
+                    let wait = next_poll.saturating_duration_since(Instant::now());
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(MetaCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break;
+                        }
+                        Ok(MetaCommand::SyncGen(generation)) => {
+                            current_gen = current_gen.max(generation);
+                            continue;
+                        }
+                        Ok(MetaCommand::MarkSeen(session)) => {
+                            if bg_daemon.is_none() {
+                                bg_daemon = DaemonConn::connect(&sock).ok();
+                            }
+                            if let Some(conn) = bg_daemon.as_mut()
+                                && conn.call(RequestBody::MarkSeen { session }).is_err()
+                            {
+                                bg_daemon = None;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    // Drain any commands queued right before we start polling so `current_gen`
+                    // reflects the latest local UI mutation.
+                    let mut stop = false;
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            MetaCommand::Shutdown => {
+                                stop = true;
+                                break;
+                            }
+                            MetaCommand::SyncGen(generation) => {
+                                current_gen = current_gen.max(generation);
+                            }
+                            MetaCommand::MarkSeen(session) => {
+                                if bg_daemon.is_none() {
+                                    bg_daemon = DaemonConn::connect(&sock).ok();
+                                }
+                                if let Some(conn) = bg_daemon.as_mut()
+                                    && conn.call(RequestBody::MarkSeen { session }).is_err()
+                                {
+                                    bg_daemon = None;
+                                }
+                            }
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+
+                    next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+                    if bg_daemon.is_none() {
+                        bg_daemon = DaemonConn::connect(&sock).ok();
+                    }
+                    let Some(conn) = bg_daemon.as_mut() else {
+                        continue;
+                    };
+                    match load_sessions(conn, &runtime_dir, &cached_sessions) {
+                        Ok(sessions) => {
+                            let waits = load_waits(conn, &sessions);
+                            let directory = conn.pending_directory.take();
+                            let seen = conn.seen.clone();
+                            cached_sessions = sessions.clone();
+                            if snap_tx
+                                .send(MetaSnapshot {
+                                    generation: current_gen,
+                                    sessions,
+                                    directory,
+                                    seen,
+                                    waits,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            wakeup.wake();
+                        }
+                        Err(_) => {
+                            bg_daemon = None;
+                        }
+                    }
+                }
+            });
+        Self {
+            cmd_tx,
+            snap_rx,
+            generation: 0,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let _ = self.cmd_tx.send(MetaCommand::SyncGen(self.generation));
+    }
+
+    fn mark_seen(&self, session: SessionId) {
+        let _ = self.cmd_tx.send(MetaCommand::MarkSeen(session));
+    }
+
+    fn try_recv(&self) -> Option<MetaSnapshot> {
+        self.snap_rx.try_recv().ok()
+    }
+}
+
+impl Drop for MetaPoller {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(MetaCommand::Shutdown);
+    }
 }
 
 fn host_label() -> String {
@@ -1541,7 +1705,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut fanout: Option<crate::fanout::FanoutStudio> = None;
     let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
     let mut fanout_refreshed = Instant::now();
+    let ui_wakeup = UiWakeup::new().map_err(|e| format!("init ui wakeup: {e}"))?;
+    let wakeup_tx = ui_wakeup.sender();
     let mut changes_loader = ChangesLoader::new();
+    changes_loader.set_wakeup(wakeup_tx.clone());
+    let mut meta_poller = MetaPoller::spawn(runtime_dir.clone(), wakeup_tx.clone());
+    let mut frame_sched = FrameScheduler::new(Instant::now());
+    let mut pending_rpc_check: Option<u64> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
     // The workspace, the account, and a thread to open at once.
@@ -1561,12 +1731,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         None;
     let mut needs_draw = true;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
-    let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
     let mut pane_drag: Option<Vec<bool>> = None;
 
     loop {
+        if let Some(before) = pending_rpc_check.take()
+            && daemon.next_id != before
+        {
+            meta_poller.invalidate();
+        }
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
         let desired_panes: BTreeSet<SessionId> = if chat_docks
             .get(&state.active_workspace)
@@ -1599,7 +1773,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 {
                     continue;
                 }
-                match ActiveHolder::connect(&runtime_dir, id) {
+                match ActiveHolder::connect(&runtime_dir, id, Some(wakeup_tx.clone())) {
                     Ok(mut h) => {
                         if let Some(&(rows, cols)) = last_pane_sizes.get(&id)
                             && rows > 0
@@ -1738,6 +1912,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions) {
                 state.sessions = fresh;
+                meta_poller.invalidate();
                 if state.panes.pane_count() == 0
                     && let Some(first) = state.sessions.first().cloned()
                 {
@@ -1751,7 +1926,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             state.status_message = Some("session exited".to_string());
             needs_draw = true;
-        } else if !dirty_panes.is_empty() && last_refresh.elapsed() >= Duration::from_millis(16) {
+        } else if frame_sched.should_refresh_dirty(!dirty_panes.is_empty(), Instant::now()) {
             let to_refresh: Vec<SessionId> = dirty_panes.iter().copied().collect();
             dirty_panes.clear();
             for sid in to_refresh {
@@ -1766,61 +1941,52 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
             needs_draw = true;
-            last_refresh = Instant::now();
+            frame_sched.mark_refreshed(Instant::now());
         }
 
-        // Periodic lightweight telemetry + agent activity refresh (every 1.5s).
-        if last_meta_refresh.elapsed() >= Duration::from_millis(1500) {
+        // Apply completed background daemon metadata snapshots without blocking the render thread (#641).
+        while let Some(mut snap) = meta_poller.try_recv() {
+            if snap.generation < meta_poller.generation() {
+                continue;
+            }
             let now = Instant::now();
-            if let Some(fid) = state.panes.focused()
-                && let Some(h) = holders.get_mut(&fid)
-            {
-                let mem = h.refresh_memory_bytes();
-                if let Some(s) = state.sessions.iter_mut().find(|s| s.id == fid)
-                    && s.memory_bytes != mem
-                {
+            let prev_local: BTreeMap<SessionId, (Option<u64>, AgentActivity)> = state
+                .sessions
+                .iter()
+                .map(|s| (s.id, (s.memory_bytes, s.activity)))
+                .collect();
+            for s in &mut snap.sessions {
+                if let Some(&(mem, act)) = prev_local.get(&s.id) {
                     s.memory_bytes = mem;
-                    needs_draw = true;
+                    s.activity = act;
                 }
             }
-            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions)
-                && (fresh.len() != state.sessions.len()
-                    || fresh.iter().zip(&state.sessions).any(|(a, b)| {
-                        a.id != b.id
-                            || a.state != b.state
-                            || a.child_pid != b.child_pid
-                            || a.agent_name != b.agent_name
-                            || a.mark != b.mark
-                            || a.names != b.names
-                    }))
+            if snap.sessions.len() != state.sessions.len()
+                || snap.sessions.iter().zip(&state.sessions).any(|(a, b)| {
+                    a.id != b.id
+                        || a.state != b.state
+                        || a.child_pid != b.child_pid
+                        || a.agent_name != b.agent_name
+                        || a.mark != b.mark
+                        || a.names != b.names
+                })
             {
-                state.sessions = fresh;
+                state.sessions = snap.sessions;
                 needs_draw = true;
             }
-            needs_draw |= remote_poller.tick(&mut daemon, &mut state);
-            // Presence and age move on their own: keep the open Hosts modal current.
-            if state.overlay == OverlayMode::Machines {
-                needs_draw |= refresh_network(&mut daemon, &mut state);
-                if state.network.tab == network::Tab::Clients {
-                    let socket = poimen_daemon::socket_path(&runtime_dir);
-                    needs_draw |= refresh_clients(&socket, &mut state);
-                }
-            }
-            if state.overlay == OverlayMode::Plugins {
-                let before = state.plugins.clone();
-                state.plugins.refresh(&mut |r| daemon.call(r));
-                needs_draw |= before != state.plugins;
-            }
-            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
-                state.status_message = Some(notice);
+            if let Some(directory) = snap.directory
+                && state.directory != directory
+            {
+                state.directory = directory;
                 needs_draw = true;
             }
-            let waits = load_waits(&mut daemon, &state.sessions);
+            daemon.seen = snap.seen;
+
             let focused_id = state.panes.focused();
             let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
             tracker.prune(&live_ids);
             for s in &mut state.sessions {
-                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
+                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &snap.waits);
                 // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
                 let screen = holders
                     .contains_key(&s.id)
@@ -1846,7 +2012,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
             for session in tracker.take_seen_here() {
-                let _ = daemon.call(RequestBody::MarkSeen { session });
+                meta_poller.mark_seen(session);
             }
             let entered = tracker.take_entered();
             // The first look at the sessions is not news: only what starts waiting afterwards is.
@@ -1863,6 +2029,40 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let new_unseen = tracker.unseen_sessions().clone();
             if state.unseen_attention != new_unseen {
                 state.unseen_attention = new_unseen;
+                needs_draw = true;
+            }
+        }
+
+        // Periodic lightweight local UI checks (every 1.5s): focused holder memory + active overlays.
+        if last_meta_refresh.elapsed() >= IDLE_TIMER_INTERVAL {
+            let now = Instant::now();
+            if let Some(fid) = state.panes.focused()
+                && let Some(h) = holders.get_mut(&fid)
+            {
+                let mem = h.refresh_memory_bytes();
+                if let Some(s) = state.sessions.iter_mut().find(|s| s.id == fid)
+                    && s.memory_bytes != mem
+                {
+                    s.memory_bytes = mem;
+                    needs_draw = true;
+                }
+            }
+            needs_draw |= remote_poller.tick(&mut daemon, &mut state);
+            // Presence and age move on their own: keep the open Hosts modal current.
+            if state.overlay == OverlayMode::Machines {
+                needs_draw |= refresh_network(&mut daemon, &mut state);
+                if state.network.tab == network::Tab::Clients {
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    needs_draw |= refresh_clients(&socket, &mut state);
+                }
+            }
+            if state.overlay == OverlayMode::Plugins {
+                let before = state.plugins.clone();
+                state.plugins.refresh(&mut |r| daemon.call(r));
+                needs_draw |= before != state.plugins;
+            }
+            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
+                state.status_message = Some(notice);
                 needs_draw = true;
             }
             last_meta_refresh = now;
@@ -2185,7 +2385,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             last_layout = layout_metrics;
         }
 
-        if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
+        let has_active_polled_surface = work.is_some()
+            || remote_term.is_some()
+            || remote_pending.is_some()
+            || host_probes.is_some()
+            || committing.is_some()
+            || accounts_studio.is_some()
+            || fanout.is_some()
+            || network_job.is_some()
+            || chat_docks.contains_key(&state.active_workspace);
+        let wait_timeout = if needs_draw {
+            Duration::ZERO
+        } else {
+            frame_sched.next_timeout(
+                !dirty_panes.is_empty(),
+                has_active_polled_surface,
+                last_meta_refresh + IDLE_TIMER_INTERVAL,
+                Instant::now(),
+            )
+        };
+        let wake = ui_wakeup
+            .wait_for_input_or_wake(wait_timeout)
+            .map_err(|e| format!("poll error: {e}"))?;
+        if wake == WakeResult::Terminal
+            && event::poll(Duration::ZERO).map_err(|e| format!("poll error: {e}"))?
+        {
+            pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {
                 if let Some(confirm) = close_decision(&event, &last_layout, state.tui.mouse)
@@ -6503,7 +6728,7 @@ fn spawn_role_in_tui(
         Ok((sid, _, _, pane_opt)) => {
             if note.is_none()
                 && let Some(prompt_text) = prepared.first_prompt.as_deref()
-                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
+                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid, None)
             {
                 thread::sleep(Duration::from_millis(60));
                 let payload = poimen_local::bracketed_paste(prompt_text);
