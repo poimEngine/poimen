@@ -41,3 +41,18 @@ pub fn wait_screen_contains(rx: &mpsc::Receiver<Vec<u8>>, screen: &mut MiniVtScr
         }
     }
 }
+
+#[allow(dead_code)]
+pub fn wait_screen_without(rx: &mpsc::Receiver<Vec<u8>>, screen: &mut MiniVtScreen, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while screen.text().contains(needle) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(bytes) => screen.feed(&bytes),
+            Err(_) => panic!(
+                "timed out waiting for {needle:?} to disappear from rendered TUI screen:\n{}",
+                screen.text()
+            ),
+        }
+    }
+}

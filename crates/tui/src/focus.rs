@@ -25,6 +25,9 @@ pub enum Action {
     SendPty(Vec<u8>),
     FocusPty,
     FocusNav,
+    FocusAgent(poimen_domain::session::SessionId),
+    FocusThread(poimen_protocol::v2::Uuid),
+    SelectWorkspace(poimen_domain::topology::WorkspaceId),
     OpenActions,
     OpenCommandPalette,
     SubmitCommand(String),
@@ -189,6 +192,13 @@ impl InputRouter {
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
+        }
+        // Contract `10 §2.1 & §3.1` Level 1 Escape Hatch: `Ctrl+Shift+P` opens Universal Palette
+        // from any focus scope while preserving plain `Ctrl+P` for `06.2 Files` Quick File Open.
+        if is_palette_escape_hatch(key) {
+            self.prefix_armed = false;
+            self.leader_seq.clear();
+            return Action::OpenActions;
         }
         match self.focus {
             FocusMode::Pty => self.handle_pty_key(key),
@@ -501,6 +511,9 @@ impl InputRouter {
                     return Action::SidebarSetPresentation(
                         crate::workspace_tree::SidebarPresentation::ProjectRail,
                     );
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    return Action::OpenActions;
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     return Action::ToggleSummary;
@@ -824,6 +837,15 @@ impl InputRouter {
             _ => Action::None,
         }
     }
+}
+
+/// Level 1 Escape Hatch (`10 §2.1 & §3.1`): `Ctrl+Shift+P` opens Universal Palette everywhere,
+/// strictly leaving plain `Ctrl+P` untouched for `06.2 Files` Quick File Open (#629).
+pub fn is_palette_escape_hatch(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('p' | 'P'))
 }
 
 fn matches_binding(code: KeyCode, spec: &str) -> bool {

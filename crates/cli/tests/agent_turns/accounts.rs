@@ -343,7 +343,13 @@ fn native_chat_split_routes_input_and_transfers_only_reviewed_context() {
     tui.press("jx");
     tui.see("Transfer to id-b");
     tui.press("discarded text");
-    tui.escape("claude-api-acp@a");
+    tui.see("discarded text");
+    // Wait until the side-by-side transfer pane actually closes (the source pane's
+    // `claude-api-acp@a` header is already visible beside it) so the next F9 escape
+    // sequence cannot coalesce with the pending Esc into `\x1b\x1b[20~`.
+    tui.press("\u{1b}");
+    tui.see_gone("Transfer to id-b");
+    tui.see("claude-api-acp@a");
     assert_eq!(
         d.one(&["list", "w1"])["page"]["threads"]
             .as_array()

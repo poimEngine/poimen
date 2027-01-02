@@ -3007,6 +3007,19 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         && k.modifiers.contains(KeyModifiers::CONTROL)
                         && matches!(k.code, KeyCode::Char('i' | 'I'))
             );
+            let is_palette_hatch = matches!(
+                &event,
+                Event::Key(k) if crate::focus::is_palette_escape_hatch(*k)
+            );
+            if is_palette_hatch && actions.is_none() && closing.is_none() && !router.editing_label()
+            {
+                state.overlay = OverlayMode::None;
+                state.summary.close();
+                actions = Some(crate::layout::actions::Menu::from_state(&state));
+                state.status_message = None;
+                needs_draw = true;
+                continue;
+            }
             let chat_has_focus = chat_docks
                 .get(&state.active_workspace)
                 .is_some_and(|d| d.focused());
@@ -5446,7 +5459,53 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     | Action::OpenFilter
                     | Action::SubmitCommand(_) => {}
                     Action::OpenActions => {
-                        actions = Some(Default::default());
+                        actions = Some(crate::layout::actions::Menu::from_state(&state));
+                        state.status_message = None;
+                        needs_draw = true;
+                    }
+                    Action::FocusAgent(sid) => {
+                        if let Some(dock) = chat_docks.get_mut(&state.active_workspace) {
+                            dock.focus_shell();
+                        }
+                        focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
+                        router.focus = FocusMode::Pty;
+                        state.status_message = None;
+                        needs_draw = true;
+                    }
+                    Action::FocusThread(thread) => {
+                        let focused_existing = chat_docks
+                            .get_mut(&state.active_workspace)
+                            .is_some_and(|d| d.focus_thread(thread))
+                            || chat_docks.values_mut().any(|d| d.focus_thread(thread));
+                        if !focused_existing {
+                            let ws = state
+                                .sidebar
+                                .chat_threads
+                                .iter()
+                                .find(|t| t.thread == thread)
+                                .and_then(|t| t.workspace)
+                                .or(state.active_workspace)
+                                .map(|w| w.to_string());
+                            want_chat = Some((ws, None, Some(thread)));
+                        }
+                        router.focus = FocusMode::Pty;
+                        state.status_message = None;
+                        needs_draw = true;
+                    }
+                    Action::SelectWorkspace(ws) => {
+                        state.active_workspace = Some(ws);
+                        if let Some(sid) = state
+                            .sessions
+                            .iter()
+                            .find(|s| s.workspace == Some(ws))
+                            .map(|s| s.id)
+                        {
+                            if let Some(dock) = chat_docks.get_mut(&state.active_workspace) {
+                                dock.focus_shell();
+                            }
+                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
+                            router.focus = FocusMode::Pty;
+                        }
                         state.status_message = None;
                         needs_draw = true;
                     }

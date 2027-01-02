@@ -313,7 +313,8 @@ impl HistoryView {
 }
 
 const HELP_ROWS: &[&str] = &[
-    "  Actions    Prefix Space or F1 in NAV | :actions | Search in English or Spanish",
+    "  Palette    Ctrl+Shift+P (anywhere) | Ctrl+K / F1 in NAV | Prefix Space | :actions",
+    "  Files      Ctrl+P reserved for Quick File Open (06.2 Files, Contract 10 §3.4)",
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
     "  Ctrl-b / or PgUp     Pane history: v/V visual copy (y yank), PgUp/PgDn j/k g/G, / search, Esc",
     "  Mouse drag (or Shift+drag)  Select text in PTY pane and copy to clipboard (OSC 52 + local)",
