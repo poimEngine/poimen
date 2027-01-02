@@ -1738,3 +1738,138 @@ fn session_summary_05_renders_all_sections_docks_at_140_collapses_on_narrow_or_s
         state.panes.pane_count()
     ));
 }
+
+#[test]
+fn universal_fuzzy_palette_jumps_to_threads_agents_workspaces_worktrees_and_respects_contract_10() {
+    use crossterm::event::Event;
+    use poimen_tui::git_changes::WorktreeChangesGroup;
+    use poimen_tui::layout::actions::Menu;
+    use poimen_tui::shortcuts::{REGISTRY, audit_collisions};
+    use poimen_tui::workspace_tree::ChatThreadSummary;
+    use std::path::PathBuf;
+
+    // 1. Contract 10 §4 automated zero-collision audit MUST pass with 0 collisions.
+    let collisions = audit_collisions(REGISTRY);
+    assert!(
+        collisions.is_empty(),
+        "Contract 10 shortcut collisions:\n{collisions:#?}"
+    );
+
+    // 2. Ctrl+Shift+P is Level 1 escape hatch everywhere; Ctrl+K opens palette in NAV only;
+    //    plain Ctrl+P stays reserved for `06.2 Files` Quick File Open (#629).
+    let mut router = InputRouter::default();
+    let ctrl_shift_p = key(
+        KeyCode::Char('P'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    let ctrl_p = key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let ctrl_k = key(KeyCode::Char('k'), KeyModifiers::CONTROL);
+
+    // PTY mode: Ctrl+Shift+P opens palette, Ctrl+K & Ctrl+P pass through to PTY.
+    assert_eq!(router.handle_key(ctrl_shift_p), Action::OpenActions);
+    assert_eq!(router.handle_key(ctrl_p), Action::SendPty(vec![0x10]));
+    assert_eq!(router.handle_key(ctrl_k), Action::SendPty(vec![0x0b]));
+
+    // NAV mode: Ctrl+Shift+P and Ctrl+K open palette; Ctrl+P stays unbound (reserved for Files).
+    router.focus = FocusMode::Nav;
+    assert_eq!(router.handle_key(ctrl_shift_p), Action::OpenActions);
+    assert_eq!(router.handle_key(ctrl_k), Action::OpenActions);
+    assert_eq!(router.handle_key(ctrl_p), Action::None);
+
+    // History & Command modes: Level 1 escape hatch Ctrl+Shift+P still opens palette!
+    router.focus = FocusMode::History;
+    assert_eq!(router.handle_key(ctrl_shift_p), Action::OpenActions);
+    router.focus = FocusMode::Command;
+    assert_eq!(router.handle_key(ctrl_shift_p), Action::OpenActions);
+
+    // 3. Universal Palette populated from live ViewState jumps to threads, agents, workspaces,
+    //    worktrees, linked PRs/issues, and fuzzy-matches ES/EN queries.
+    let (mut state, w1, w2, ..) = multi_workspace_state();
+    state.sessions[0].names.workspace = Some("api".into());
+    state.sessions[2].names.workspace = Some("payments".into());
+    let thread_id = poimen_protocol::v2::Uuid::from_bytes([7u8; 16]);
+    state.sidebar.chat_threads.push(ChatThreadSummary {
+        thread: thread_id,
+        workspace: Some(w1),
+        title: "Auth migration".into(),
+        provider: Some("anthropic".into()),
+        activity: AgentActivity::Waiting,
+        pending_requests: 1,
+        is_focused: false,
+    });
+    state.change_groups.push(WorktreeChangesGroup {
+        worktree: poimen_protocol::v2::Uuid::from_bytes([8u8; 16]),
+        version: "v1".into(),
+        repo_name: "poimen".into(),
+        worktree_path: PathBuf::from("/tmp/poimen"),
+        branch: "feat/universal-palette".into(),
+        detached_head: false,
+        items: Vec::new(),
+        truncated: false,
+        base_rev: None,
+    });
+    state.summary.linked_work.push("PR #648 (open)".into());
+
+    let layout = LayoutMetrics::default();
+    let run_query = |q: &str| {
+        let mut menu = Menu::from_state(&state);
+        assert_eq!(
+            menu.input(&Event::Paste(q.to_string()), &layout, true),
+            None
+        );
+        menu.input(&Event::Key(KeyCode::Enter.into()), &layout, true)
+    };
+
+    // Jump to `:chat` thread via fuzzy query
+    assert_eq!(run_query("auth mig"), Some(Action::FocusThread(thread_id)));
+    assert_eq!(run_query("amig"), Some(Action::FocusThread(thread_id)));
+
+    // Jump to live Agent via fuzzy query
+    assert_eq!(
+        run_query("worker-1"),
+        Some(Action::FocusAgent(SessionId::new(2)))
+    );
+
+    // Jump to Workspace via name
+    assert_eq!(run_query("payments"), Some(Action::SelectWorkspace(w2)));
+
+    // Jump to Git Worktree branch -> opens `:diff`
+    assert_eq!(
+        run_query("feat/universal-palette"),
+        Some(Action::SubmitCommand("diff".into()))
+    );
+
+    // Jump to linked PR -> opens `:summary`
+    assert_eq!(
+        run_query("#648"),
+        Some(Action::SubmitCommand("summary".into()))
+    );
+
+    // Fuzzy static action (Spanish & English)
+    assert_eq!(
+        run_query("fnt"),
+        Some(Action::SubmitCommand("fanout".into()))
+    );
+
+    // Renders pure ASCII cleanly at 80x24 with dynamic items
+    state.ascii_only = true;
+    let menu = Menu::from_state(&state);
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            let mut m = render_with_layout(f, &state);
+            menu.render(f, &state, &mut m);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..24 {
+        for x in 0..80 {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(rendered.is_ascii(), "{rendered}");
+    assert!(rendered.contains("Palette (Ctrl+Shift+P)"), "{rendered}");
+}
