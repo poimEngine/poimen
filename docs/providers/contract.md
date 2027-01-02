@@ -200,3 +200,44 @@ Code and run `python3 -B tests/fixtures/fake-agent/claude_loopback.py target/rel
 after a release build. The fixture uses an isolated home, synthetic key,
 disabled tools and a loopback endpoint. It checks the outgoing system guide
 and returns HTTP 400 before any model response.
+
+## Accounts, Quotas & Explicit Capabilities Matrix (#480)
+
+Launch-only adapters (`Adapter::Generic`) continue working unchanged even when no
+account or quota probe exists. Account identification, profile isolation, and quota
+queries are declared explicitly per `(product, version, execution_mode)` in
+`poimen_providers::capabilities` and are **never** inferred from PTY terminal text or
+project-scoped configuration (`.poimen/config.toml`).
+
+### Product Distinction: Antigravity (`agy`) vs. Gemini CLI
+
+Poimen's built-in `gemini` vendor currently invokes `agy` (Antigravity) to preserve
+existing roles. `ProductKind::detect` distinguishes:
+- **`Antigravity` (`agy`)**: any vendor whose executable basename is `agy` (including the
+  built-in `gemini` vendor) or vendor name is `antigravity`/`agy`.
+- **`GeminiCli`**: a separate installation whose executable is `gemini` / `gemini-cli`.
+
+Sharing a model name between Antigravity and Gemini CLI never authorizes sharing quota
+readings or account attribution between the two products.
+
+### Capability Matrix
+
+| Product | Mode | Profile isolation | Account verify | Concurrent profiles | Plan quota | Windows / Resets | Spend / Credits | Turn tokens / cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | PTY / CLI | `CLAUDE_CONFIG_DIR` | Yes | Yes | Supported | Yes (`5h`, `7d`) | Yes | No (PTY) |
+| Claude Code | ACP | `CLAUDE_CONFIG_DIR` | Yes | Yes | Supported | Yes (`5h`, `7d`) | Yes | Tokens + Cost |
+| Codex | PTY / CLI | `CODEX_HOME` | Yes | Yes | Supported | Yes (App Server) | Yes | No (PTY) |
+| Codex | ACP | `CODEX_HOME` | Yes | Yes | Supported | Yes (App Server) | Yes | Tokens (cost N/A) |
+| Antigravity (`agy >= 1.6`) | PTY / CLI | Global only (no env override) | Via `agy usage --json` | No | Supported | Yes (model groups) | Yes | ACP tokens only |
+| Antigravity (`agy < 1.0`) | PTY / CLI | No | No | No | Unavailable | No | No | No |
+| Gemini CLI (`gemini`) | PTY / ACP | No | No | No | Unavailable | No | No | ACP tokens only |
+| API-only vendor | PTY / ACP | N/A | No | Yes | Unavailable | No | Currency / period / budget | ACP tokens + cost |
+| Local runtime (`ollama`) | PTY / ACP | N/A | No | Yes | **Not applicable** («No aplica») | No | No | ACP tokens only |
+| Custom / Generic | PTY | No | No | No | Unavailable | No | No | No |
+
+### Safety & Resource Bounds
+
+- Structured channels only: PTY screen text never declares account identity, quota, or spend.
+- User scope only: project configuration cannot register accounts, inject probe commands, or override the effective account.
+- Hard probe bounds: stdout capped at `MAX_PROBE_BYTES` (128 KiB), wall-clock timeout capped (`DEFAULT_PROBE_TIMEOUT`, 15 s), and unforced refreshes throttled (`MIN_PROBE_INTERVAL_MS`, 5 s).
+- Run offline conformance tests without secrets or network via `cargo test --locked -p poimen-providers --test quota_conformance`.

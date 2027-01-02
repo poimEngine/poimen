@@ -1,0 +1,75 @@
+version = 3
+coordinator = "lead"
+
+[[nodes]]
+id = "lead"
+role = "brain"
+outputs = [{name = "brief", format = "json:brief/v1"}]
+position = {x = -3, y = 1}
+
+[[nodes]]
+id = "coder"
+role = "coder"
+inputs = [{name = "task", format = "json:brief/v1"}]
+output = "diff"
+outputs = [{name = "question", format = "text"}]
+
+[[nodes]]
+id = "tester"
+role = "tester"
+inputs = [{name = "spec", format = "json:brief/v1"}]
+output = "json:checks/v1"
+
+[[nodes]]
+id = "review"
+role = "reviewer"
+join = {kind = "all"}
+inputs = [{name = "patch", format = "diff"}, {name = "checks", format = "json:checks/v1"}]
+
+[[relations]]
+kind = "delegates"
+from = "lead"
+output = "brief"
+to = "coder"
+input = "task"
+
+[[relations]]
+kind = "feeds"
+from = "lead"
+output = "brief"
+to = "tester"
+input = "spec"
+
+[[relations]]
+kind = "feeds"
+from = "coder"
+output = "result"
+to = "review"
+input = "patch"
+
+[[relations]]
+kind = "feeds"
+from = "tester"
+output = "result"
+to = "review"
+input = "checks"
+
+[[relations]]
+kind = "reports"
+from = "coder"
+to = "lead"
+output = "result"
+
+[[relations]]
+kind = "consults"
+from = "coder"
+to = "tester"
+request_output = "question"
+reply_output = "result"
+max_iterations = 2
+timeout_secs = 30
+
+[[notes]]
+id = "handover"
+position = {x = 1, y = -2}
+text = "Review needs both the patch and the checks."

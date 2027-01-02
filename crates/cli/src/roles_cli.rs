@@ -192,6 +192,16 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
     let flow =
         poimen_config::catalog::load_reference(path).map_err(|e| runtime_err("invalid_flow", e))?;
     let config = load_env()?.config;
+    if flow.version == poimen_domain::flow::VERSION_V3 {
+        poimen_domain::bus::validate_request_id(revision)
+            .map_err(|_| runtime_err("invalid_pattern", "invalid input revision"))?;
+        let compiled = poimen_config::patterns::compile_relationship_plan(&flow, &config)
+            .map_err(|e| runtime_err("invalid_pattern", e))?;
+        print_json(
+            &json!({"ok":true,"preview":true,"version":flow.version,"input_revision":revision,"goal":goal,"ready":[flow.coordinator],"compiled":compiled}),
+        );
+        return Ok(());
+    }
     let starters: Option<Vec<String>> = flow.is_event_driven().then(|| {
         flow.nodes
             .iter()
@@ -235,10 +245,10 @@ pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
     match sub {
         "list" => run_pattern_list(&env),
         "show" => run_pattern_show(&env, &args[1..]),
-        "new" => run_pattern_new(&env, &args[1..]),
-        "duplicate" => run_pattern_duplicate(&env, &args[1..]),
+        "new" => run_pattern_new(runtime_dir, &env, &args[1..]),
+        "duplicate" => run_pattern_duplicate(runtime_dir, &env, &args[1..]),
         "validate" => run_pattern_validate(&env, &args[1..]),
-        "delete" => run_pattern_delete(&env, &args[1..]),
+        "delete" => run_pattern_delete(runtime_dir, &env, &args[1..]),
         "runs" | "pause" | "resume" | "status" | "stop" => {
             event_control(runtime_dir, sub, &args[1..])
         }
@@ -420,7 +430,27 @@ fn require_explicit_scope(
     }
 }
 
-fn run_pattern_new(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+fn save_cli_pattern(
+    runtime: &Path,
+    env: &LoadedEnv,
+    scope: poimen_config::patterns::PatternScope,
+    name: &str,
+    flow: &poimen_domain::flow::Flow,
+    force: bool,
+) -> Result<PathBuf, CliError> {
+    if let Some(mut writer) = crate::library::PatternWriter::connect(runtime, &env.cwd, scope)? {
+        let source = poimen_config::patterns::preview_toml(flow)
+            .map_err(|e| runtime_err("invalid_pattern", e))?;
+        writer.save(name, &source, force)?;
+        return Ok(scope
+            .dir(&env.config_root, &env.cwd)
+            .join(format!("{name}.toml")));
+    }
+    poimen_config::patterns::save_pattern(&env.config_root, &env.cwd, scope, name, flow, force)
+        .map_err(|e| runtime_err("pattern_save_failed", e))
+}
+
+fn run_pattern_new(runtime: &Path, env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
     const CMD_USAGE: &str = "usage: poimen pattern new <NAME> (--project | --user) [--kind <dag|orchestrator-worker|hierarchical|blackboard|market>] [--from <REF>] [--description <TEXT>] [--force]";
     let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
         return Err(usage(CMD_USAGE));
@@ -503,15 +533,7 @@ fn run_pattern_new(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
     {
         return Err(runtime_err("invalid_pattern", err.message));
     }
-    let path = poimen_config::patterns::save_pattern(
-        &env.config_root,
-        &env.cwd,
-        scope,
-        name,
-        &flow,
-        force,
-    )
-    .map_err(|e| runtime_err("pattern_save_failed", e))?;
+    let path = save_cli_pattern(runtime, env, scope, name, &flow, force)?;
     // Ensure deterministic output metadata.
     flow.validate()
         .map_err(|e| runtime_err("invalid_pattern", e))?;
@@ -527,7 +549,7 @@ fn run_pattern_new(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_pattern_duplicate(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+fn run_pattern_duplicate(runtime: &Path, env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
     const CMD_USAGE: &str =
         "usage: poimen pattern duplicate <SOURCE> <NEW_NAME> (--project | --user) [--force]";
     if args.len() < 2 || args[0].starts_with('-') || args[1].starts_with('-') {
@@ -551,15 +573,7 @@ fn run_pattern_duplicate(env: &LoadedEnv, args: &[String]) -> Result<(), CliErro
     let scope = require_explicit_scope(project, user, CMD_USAGE)?;
     let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, source)
         .map_err(|e| runtime_err("unknown_pattern", e))?;
-    let path = poimen_config::patterns::save_pattern(
-        &env.config_root,
-        &env.cwd,
-        scope,
-        target,
-        &resolved.flow,
-        force,
-    )
-    .map_err(|e| runtime_err("pattern_save_failed", e))?;
+    let path = save_cli_pattern(runtime, env, scope, target, &resolved.flow, force)?;
     print_json(&json!({
         "ok": true,
         "source": resolved.name,
@@ -619,7 +633,7 @@ fn run_pattern_validate(env: &LoadedEnv, args: &[String]) -> Result<(), CliError
     }
 }
 
-fn run_pattern_delete(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+fn run_pattern_delete(runtime: &Path, env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
     const CMD_USAGE: &str = "usage: poimen pattern delete <NAME> (--project | --user)";
     let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
         return Err(usage(CMD_USAGE));
@@ -636,9 +650,17 @@ fn run_pattern_delete(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> 
         }
     }
     let scope = require_explicit_scope(project, user, CMD_USAGE)?;
-    let path =
+    let path = if let Some(mut writer) =
+        crate::library::PatternWriter::connect(runtime, &env.cwd, scope)?
+    {
+        let format = writer.delete(clean_name)?;
+        scope
+            .dir(&env.config_root, &env.cwd)
+            .join(format!("{clean_name}.{}", format.extension()))
+    } else {
         poimen_config::patterns::delete_pattern(&env.config_root, &env.cwd, scope, clean_name)
-            .map_err(|e| runtime_err("pattern_delete_failed", e))?;
+            .map_err(|e| runtime_err("pattern_delete_failed", e))?
+    };
     print_json(&json!({
         "ok": true,
         "deleted": clean_name,
@@ -793,8 +815,31 @@ fn run_pattern_launch(
         .transpose()?;
     let env = target_env.as_ref().unwrap_or(env);
     let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name);
+    // A broken typed override must never fall through to a same-name ordered launch.
+    if let Err(e) = &resolved
+        && env.config.patterns.contains_key(name)
+        && !poimen_config::patterns::pattern_layers(&env.config_root, &env.cwd, name)
+            .map_err(|e| runtime_err("invalid_pattern", e))?
+            .is_empty()
+    {
+        return Err(runtime_err("invalid_pattern", e));
+    }
+    if let Ok(ref pattern) = resolved {
+        pattern
+            .flow
+            .require_supported_version(poimen_domain::flow::VERSION_V3)
+            .map_err(|e| runtime_err("unsupported_flow_version", e))?;
+        if pattern.flow.version == poimen_domain::flow::VERSION_V3 && !env.config.flow.demand_driven
+        {
+            return Err(runtime_err(
+                "scheduler_disabled",
+                "enable flow.demand_driven before launching a relationship graph",
+            ));
+        }
+    }
     if let Ok(ref pattern) = resolved
-        && pattern.flow.is_event_driven()
+        && (pattern.flow.is_event_driven()
+            || pattern.flow.version == poimen_domain::flow::VERSION_V3)
     {
         if shell_fallback || no_prompt_paste {
             return Err(usage("event patterns require role delivery"));

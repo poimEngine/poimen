@@ -61,7 +61,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: s2,
@@ -77,7 +77,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 1,
@@ -110,6 +110,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -121,6 +122,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)
@@ -264,4 +266,114 @@ fn sgr_and_x10_mouse_encoding_match_terminal_standards() {
     )
     .unwrap();
     assert_eq!(x10, vec![0x1b, b'[', b'M', 34, 35, 36]);
+}
+
+#[test]
+fn footer_counts_live_sessions_once_and_marks_partial_telemetry() {
+    let (mut state, _, _) = split_state();
+    let (_, full) = render_metrics(&state, 80, 24);
+    assert!(
+        full.contains("Sessions 2  |  PIDs 2  |  RAM 20.0 MiB"),
+        "{full}"
+    );
+    state.sessions[1].child_pid = state.sessions[0].child_pid;
+    state.sessions[1].memory_bytes = None;
+    state.sessions.push(state.sessions[0].clone());
+    state.focus = FocusMode::Command;
+    let (_, partial) = render_metrics(&state, 80, 24);
+    assert!(
+        partial.contains("Sessions 2  |  PIDs 1  |  RAM 8.0 MiB + ?"),
+        "{partial}"
+    );
+    state.sessions[1].child_pid = None;
+    let (_, compact) = render_metrics(&state, 48, 20);
+    assert!(compact.contains("PTY 2 | PID 1+? | RAM 8.0 MiB + ?"));
+    state.sessions[1].state = StateInfo::Failed;
+    let (_, live) = render_metrics(&state, 80, 24);
+    assert!(live.contains("Sessions 1  |  PIDs 1  |  RAM 8.0 MiB"));
+    state.tui.show_footer = false;
+    assert!(!render_metrics(&state, 80, 24).1.contains("All PTYs"));
+}
+
+#[test]
+fn visual_and_mouse_selection_renders_highlight_and_history_footer_in_color_and_ascii() {
+    use poimen_tui::layout::HistoryView;
+    use poimen_tui::selection::{CellPos, PaneSelection, SelectionMode};
+    use ratatui::style::Modifier;
+
+    let (mut state, _, s2) = split_state();
+    state.focus = FocusMode::History;
+    state.history = Some(HistoryView::new(s2));
+    state.selection = Some(PaneSelection {
+        session: s2,
+        mode: SelectionMode::Char,
+        anchor: CellPos { row: 0, col: 0 },
+        cursor: CellPos { row: 0, col: 2 },
+        active_drag: false,
+    });
+
+    // Color mode: footer shows HIST VISUAL and selected cells use theme selection colors.
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut metrics = poimen_tui::layout::LayoutMetrics::default();
+    terminal
+        .draw(|f| {
+            metrics = render_with_layout(f, &state);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..24 {
+        for x in 0..80 {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(rendered.contains("HIST VISUAL bottom"), "{rendered}");
+    let inner = metrics.pane_inner_rect(s2).expect("s2 inner rect");
+    // Cursor cell at (0, 2) has BOLD + UNDERLINED on top of selection style.
+    assert!(
+        buf[(inner.x + 2, inner.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    // Non-selected cell at (0, 3) ('H' of "RIGHT") keeps default background, unlike (0, 0).
+    assert_ne!(buf[(inner.x, inner.y)].bg, buf[(inner.x + 3, inner.y)].bg);
+
+    // Pure --ascii line selection: footer shows HIST V-LINE and cells use REVERSED without non-ASCII.
+    state.ascii_only = true;
+    state.selection = Some(PaneSelection {
+        session: s2,
+        mode: SelectionMode::Line,
+        anchor: CellPos { row: 0, col: 0 },
+        cursor: CellPos { row: 0, col: 1 },
+        active_drag: false,
+    });
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut ascii_metrics = poimen_tui::layout::LayoutMetrics::default();
+    terminal
+        .draw(|f| {
+            ascii_metrics = render_with_layout(f, &state);
+        })
+        .unwrap();
+    let ascii_buf = terminal.backend().buffer();
+    let mut ascii_rendered = String::new();
+    for y in 0..24 {
+        for x in 0..80 {
+            ascii_rendered.push_str(ascii_buf[(x, y)].symbol());
+        }
+        ascii_rendered.push('\n');
+    }
+    assert!(ascii_rendered.is_ascii(), "{ascii_rendered}");
+    assert!(
+        ascii_rendered.contains("HIST V-LINE bottom"),
+        "{ascii_rendered}"
+    );
+    let inner_ascii = ascii_metrics.pane_inner_rect(s2).expect("s2 inner rect");
+    assert!(
+        ascii_buf[(inner_ascii.x, inner_ascii.y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
 }

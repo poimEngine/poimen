@@ -43,8 +43,13 @@ pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+pub(crate) mod fanouts;
+pub(crate) mod flow_origins;
+mod flow_routes;
+pub(crate) mod flow_tickets;
 mod journal;
 pub(crate) mod ledger;
+pub(crate) mod library;
 mod lifecycle;
 pub(crate) mod partitions;
 pub(crate) mod patterns;
@@ -52,6 +57,7 @@ pub mod peers;
 pub(crate) mod plugins;
 pub(crate) mod pr_feedback;
 pub(crate) mod pulls;
+pub(crate) mod quota_history;
 pub(crate) mod schedules;
 pub(crate) mod threads;
 pub(crate) mod worktrees;
@@ -204,6 +210,8 @@ impl Store {
              );",
         )
         .map_err(db_err)?;
+        conn.execute_batch(include_str!("store/library.sql"))
+            .map_err(db_err)?;
         conn.execute_batch(include_str!("store/resources.sql"))
             .map_err(db_err)?;
         // Idempotent schema migration for pre-existing state.db files.
@@ -224,13 +232,16 @@ impl Store {
         conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
         conn.execute_batch(capacity::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(fanouts::SCHEMA).map_err(db_err)?;
         conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
         conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
+        quota_history::init_schema(conn).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;

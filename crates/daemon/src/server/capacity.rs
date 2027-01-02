@@ -93,17 +93,38 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, (ErrorCode,
     Err((code, message.into()))
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Caller<'a> {
     Client(&'a UnixStream),
+    Event {
+        run: Uuid,
+        ticket: Uuid,
+        max_sessions: u32,
+    },
+    EventSetup {
+        run: Uuid,
+        ticket: Uuid,
+    },
     Pattern(Uuid),
     /// A turn that was already accepted.
     Turn,
 }
+impl<'a> From<&'a UnixStream> for Caller<'a> {
+    fn from(conn: &'a UnixStream) -> Self {
+        Self::Client(conn)
+    }
+}
+
 impl Caller<'_> {
     fn cancelled(&self, shared: &Shared) -> bool {
         match self {
             Self::Client(conn) => poimen_local::disconnected(*conn).unwrap_or(true),
             Self::Pattern(id) => !lock(&shared.store).pattern_live(*id).unwrap_or(false),
+            Self::Event { run, ticket, .. } | Self::EventSetup { run, ticket } => {
+                !lock(&shared.store)
+                    .flow_claim_live(*run, *ticket)
+                    .unwrap_or(false)
+            }
             Self::Turn => false,
         }
     }
@@ -137,7 +158,7 @@ pub(super) fn reserve(
         }
         Err(e) => return fail(ErrorCode::Internal, e.to_string()),
     };
-    if let Caller::Pattern(id) = requester {
+    if let Caller::Pattern(id) | Caller::Event { ticket: id, .. } = requester {
         // The Run writer already reserved the attempt. This same identity is
         // unique in the queue, launch journal, policy and verified delivery.
         slot.uid = id;
@@ -187,9 +208,11 @@ pub(super) fn reserve(
         };
         if joining {
             let identity = match requester {
-                Caller::Pattern(id) => Some(Identity::Pattern(id)),
+                Caller::Pattern(id) | Caller::Event { ticket: id, .. } => {
+                    Some(Identity::Pattern(id))
+                }
                 Caller::Client(_) => request_id.map(|rid| Identity::Client(rid.to_owned())),
-                Caller::Turn => None,
+                Caller::Turn | Caller::EventSetup { .. } => None,
             };
             let now = monotonic_ms().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
             permit.join(
@@ -234,6 +257,16 @@ pub(super) fn reserve(
             // Keep the registry locked between revalidation and inserting
             // Starting. Even an unconfirmed start consumes its reservation.
             let reg = lock(&shared.registry);
+            if let Caller::Event { max_sessions, .. } = requester
+                && reg
+                    .sessions
+                    .values()
+                    .filter(|s| !s.session.state().is_final())
+                    .count()
+                    >= max_sessions as usize
+            {
+                return fail(ErrorCode::ResourceCapacity, "session quota reached");
+            }
             if targets != reg.admission_targets() {
                 report.reason = "reservations changed";
                 reason = "queued: resource_capacity (reservations changed)".into();
@@ -393,6 +426,7 @@ pub(super) fn reserve(
                 topology: Some(session_topo),
                 seen_at_ms: None,
                 drain: None,
+                activity: None,
             },
         );
         (id, dir, ctx)

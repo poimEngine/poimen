@@ -12,7 +12,7 @@ fn waiting(t: &mut ActivityTracker, id: SessionId, focused: bool) -> AgentActivi
 fn an_agent_that_starts_waiting_is_news_once() {
     let mut t = ActivityTracker::default();
     let id = SessionId::new(1);
-    assert_eq!(waiting(&mut t, id, false), AgentActivity::Blocked);
+    assert_eq!(waiting(&mut t, id, false), AgentActivity::Waiting);
     assert!(t.unseen_sessions().contains(&id));
     assert_eq!(t.take_entered(), [id]);
     // Still waiting is not new.

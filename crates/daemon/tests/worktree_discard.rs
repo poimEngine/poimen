@@ -1,4 +1,6 @@
-use poimen_daemon::adapters::{discard_unused_worktree, maybe_create_git_worktree};
+use poimen_daemon::adapters::{
+    create_git_worktree_at, discard_unused_worktree, maybe_create_git_worktree,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -67,4 +69,33 @@ fn a_branch_with_its_own_commits_is_kept() {
     let error = discard_unused_worktree(&path, &branch).unwrap_err();
     assert!(error.contains("kept branch"), "{error}");
     assert!(branches(&repo).contains(&branch));
+}
+
+#[test]
+fn worktree_at_revision_starts_from_that_commit() {
+    let repo = repo("rev");
+    let first = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let (path, _) = create_git_worktree_at(&repo, "agent-1", first.trim()).unwrap();
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), first);
+}
+
+#[test]
+fn existing_directory_gets_the_next_suffix() {
+    let repo = repo("suffix");
+    let taken = repo
+        .parent()
+        .unwrap()
+        .join("_worktrees/poimen-fanout-aaaaaaaa-1");
+    std::fs::create_dir_all(taken).unwrap();
+    let (path, branch) = create_git_worktree_at(&repo, "fanout-aaaaaaaa-1", "HEAD").unwrap();
+    assert!(path.ends_with("poimen-fanout-aaaaaaaa-1-1"), "{path:?}");
+    assert_eq!(branch, "poimen/fanout-aaaaaaaa-1-1");
+}
+
+#[test]
+fn outside_git_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("poimen-wt-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(create_git_worktree_at(&dir, "agent-1", "HEAD").is_err());
 }

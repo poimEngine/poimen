@@ -151,6 +151,7 @@ pub(crate) fn reconcile_sessions(
                 topology: Some(t),
                 seen_at_ms: None,
                 drain,
+                activity: None,
             },
         );
     }
@@ -252,6 +253,7 @@ pub(crate) fn reconcile_sessions(
                     topology: session_topo,
                     seen_at_ms: None,
                     drain,
+                    activity: status.activity,
                 },
             );
             report.adopted.push(id);

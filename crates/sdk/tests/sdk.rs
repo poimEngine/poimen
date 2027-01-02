@@ -91,6 +91,7 @@ fn unavailable_rss_is_distinct_from_zero_and_cgroup_takes_precedence() {
         scrollback_bytes: None,
         descendant_count: None,
         cleanup_capability: None,
+        activity: None,
     };
     let snapshot = |s: &HolderStatus| {
         SessionResourceSnapshot::from_holder_status(

@@ -429,8 +429,45 @@ fn handle_launch(
         Some(v) => v,
         None => return refused("unavailable_provider", "selected vendor missing"),
     };
+    // Using a local account for a remote peer requires explicit authorization on this
+    // machine (`poimen account authorize ALIAS --peer PEER`, #474).
+    let account = if peer == "local" {
+        let ws_str = args.capacity.as_ref().map(|(_, ws)| ws.to_string());
+        match poimen_config::accounts::resolve(&root, &provider, None, ws_str.as_deref()) {
+            Ok(acct) => acct,
+            Err(code) => {
+                return refused(
+                    code,
+                    format!("cannot resolve local {provider} account: {code}"),
+                );
+            }
+        }
+    } else {
+        match poimen_config::accounts::resolve_for_peer(&root, &provider, peer) {
+            Ok(acct) => acct,
+            Err("account_remote_unauthorized") => {
+                return refused(
+                    "account_remote_unauthorized",
+                    format!(
+                        "using a {provider} account on this machine for peer {peer} requires explicit authorization: run `poimen account authorize <ALIAS> --peer {peer}` on this machine"
+                    ),
+                );
+            }
+            Err(code) => {
+                return refused(
+                    code,
+                    format!("cannot resolve authorized {provider} account for peer {peer}: {code}"),
+                );
+            }
+        }
+    };
+    if let Some(acct) = &account
+        && let Err(code) = poimen_config::accounts::account_env(acct)
+    {
+        return refused(code, format!("cannot isolate {provider} profile"));
+    }
     let plan = match crate::adapters::Plan::check(&cfg, &role, &provider, false) {
-        Ok(p) if p.injects_instructions() => p,
+        Ok(p) if p.injects_instructions() => p.with_account(account),
         Ok(_) => {
             return refused(
                 "invalid_request",

@@ -81,7 +81,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: SessionId::new(2),
@@ -97,7 +97,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 0,
@@ -130,6 +130,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -141,6 +142,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: Vec::new(),
     }
 }
