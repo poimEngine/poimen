@@ -16,13 +16,15 @@ pub enum FanoutUpdate {
     Listed(Result<Vec<FanoutInfo>, String>),
     /// The current record of one fan-out, after a refresh, cancel or discard.
     Info(Result<FanoutInfo, String>),
-    /// After a cancel or a confirmed discard.
+    /// After a cancel.
     Done(Result<FanoutInfo, String>),
     Started(Result<FanoutInfo, String>),
-    PickPreview(Result<(PullDraft, String), String>),
+    /// The rest answer the ask whose id they carry.
+    PickPreview(u64, Result<(PullDraft, String), String>),
     /// The fan-out and the pull request's URL.
-    Picked(Result<(FanoutInfo, String), String>),
-    DiscardPreview(Result<(Vec<DiscardItem>, String), String>),
+    Picked(u64, Result<(FanoutInfo, String), String>),
+    DiscardPreview(u64, Result<(Vec<DiscardItem>, String), String>),
+    Discarded(u64, Result<FanoutInfo, String>),
 }
 
 /// How long a confirmed pick is repeated while it is being published, as in
@@ -42,7 +44,7 @@ fn connect(socket: &Path) -> Result<ControlClient, ControlError> {
 pub fn spawn<T: Send + 'static>(
     socket: PathBuf,
     tx: Sender<FanoutUpdate>,
-    wrap: fn(Result<T, String>) -> FanoutUpdate,
+    wrap: impl FnOnce(Result<T, String>) -> FanoutUpdate + Send + 'static,
     call: impl FnOnce(&mut ControlClient, Instant) -> Result<T, ControlError> + Send + 'static,
 ) {
     std::thread::spawn(move || {
@@ -70,7 +72,7 @@ pub fn publish(
     tx: Sender<FanoutUpdate>,
     fan: poimen_protocol::v2::Uuid,
     attempt: u8,
-    token: String,
+    (ask, token): (u64, String),
 ) {
     std::thread::spawn(move || {
         let end = Instant::now() + PICK_PATIENCE;
@@ -101,7 +103,7 @@ pub fn publish(
             }
             std::thread::sleep(PICK_PAUSE);
         };
-        let _ = tx.send(FanoutUpdate::Picked(result));
+        let _ = tx.send(FanoutUpdate::Picked(ask, result));
     });
 }
 

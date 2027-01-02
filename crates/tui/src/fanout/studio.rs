@@ -17,6 +17,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Each ask's id, across studios: an answer to one closed with its view must
+/// not be taken for another's. 0 is the start form's.
+static ASKS: AtomicU64 = AtomicU64::new(1);
 
 /// What the new-fan-out form sends. The check command runs as `sh -c`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,8 +56,10 @@ enum Screen {
     Form,
 }
 
-/// A pick or discard waiting for `y`. Its text and token arrive later.
+/// A pick or discard waiting for `y`. Its text and token arrive later, with
+/// its `id`.
 struct Ask {
+    id: u64,
     pick: bool,
     attempts: Vec<u8>,
     text: Vec<String>,
@@ -86,7 +93,8 @@ pub struct FanoutStudio {
     ask: Option<Ask>,
     help: bool,
     pub notice: String,
-    busy: Option<&'static str>,
+    /// What runs, and the ask it confirmed: only that ask's answer ends it.
+    busy: Option<(u64, &'static str)>,
     task: String,
     rows: Vec<Row>,
     checks: String,
@@ -155,6 +163,29 @@ impl FanoutStudio {
         self.ask.as_ref().map(|a| a.attempts.as_slice())
     }
 
+    /// The id the answers to the open ask carry.
+    pub fn ask_id(&self) -> u64 {
+        self.ask.as_ref().map_or(0, |a| a.id)
+    }
+
+    /// The open ask, if `id` is its and it is a pick (or a discard).
+    fn waiting(&mut self, id: u64, pick: bool) -> Option<&mut Ask> {
+        self.ask.as_mut().filter(|a| a.id == id && a.pick == pick)
+    }
+
+    /// The answer to ask `id` arrived: what waited on it stops waiting.
+    fn ended(&mut self, id: u64) -> bool {
+        let busy = self.busy.is_some_and(|(b, _)| b == id);
+        let open = self.ask.as_ref().is_some_and(|a| a.id == id);
+        if busy {
+            self.busy = None;
+        }
+        if open {
+            self.ask = None;
+        }
+        busy || open
+    }
+
     fn upsert(&mut self, info: FanoutInfo) {
         match self.fanouts.iter_mut().find(|f| f.fanout == info.fanout) {
             Some(old) => *old = info,
@@ -163,55 +194,76 @@ impl FanoutStudio {
     }
 
     pub fn apply(&mut self, update: FanoutUpdate) {
-        let failed = |studio: &mut Self, e: String| {
-            studio.busy = None;
-            studio.ask = None;
-            studio.notice = e;
-        };
         match update {
             FanoutUpdate::Listed(Ok(all)) => {
                 self.fanouts = all;
                 self.selected = self.selected.min(self.fanouts.len().saturating_sub(1));
             }
             FanoutUpdate::Info(Ok(info)) => self.upsert(info),
-            FanoutUpdate::Listed(Err(e)) | FanoutUpdate::Info(Err(e)) => self.notice = e,
+            FanoutUpdate::Listed(Err(e))
+            | FanoutUpdate::Info(Err(e))
+            | FanoutUpdate::Done(Err(e)) => self.notice = e,
             FanoutUpdate::Done(Ok(info)) => {
-                self.busy = None;
-                self.ask = None;
                 self.notice.clear();
                 self.upsert(info);
             }
-            FanoutUpdate::Started(Ok(info)) => {
-                self.busy = None;
-                self.notice = format!("Started fan-out {}.", short_id(info.fanout));
-                self.show(info);
+            FanoutUpdate::Started(result) => {
+                self.ended(0);
+                match result {
+                    Ok(info) => {
+                        self.notice = format!("Started fan-out {}.", short_id(info.fanout));
+                        self.show(info);
+                    }
+                    Err(e) => self.notice = e,
+                }
             }
-            FanoutUpdate::PickPreview(Ok((draft, token))) => {
-                if let Some(ask) = self.ask.as_mut().filter(|a| a.pick) {
+            FanoutUpdate::PickPreview(id, Ok((draft, token))) => {
+                if let Some(ask) = self.waiting(id, true) {
                     ask.text = draft_lines(&draft);
                     ask.token = token;
                 }
             }
-            FanoutUpdate::DiscardPreview(Ok((items, token))) => {
+            FanoutUpdate::DiscardPreview(id, Ok((items, token))) => {
+                let Some(ask) = self.waiting(id, false) else {
+                    return;
+                };
                 if items.is_empty() {
                     self.ask = None;
                     self.notice = "Nothing to discard.".into();
-                } else if let Some(ask) = self.ask.as_mut().filter(|a| !a.pick) {
+                } else {
                     ask.text = discard_lines(&items);
                     ask.token = token;
                 }
             }
-            FanoutUpdate::Picked(Ok((info, url))) => {
-                self.busy = None;
-                self.ask = None;
-                self.notice = format!("Published {url}");
-                self.upsert(info);
+            FanoutUpdate::PickPreview(id, Err(e)) | FanoutUpdate::DiscardPreview(id, Err(e)) => {
+                if self.ask.as_ref().is_some_and(|a| a.id == id) {
+                    self.ask = None;
+                    self.notice = e;
+                }
             }
-            FanoutUpdate::Done(Err(e))
-            | FanoutUpdate::Started(Err(e))
-            | FanoutUpdate::PickPreview(Err(e))
-            | FanoutUpdate::DiscardPreview(Err(e))
-            | FanoutUpdate::Picked(Err(e)) => failed(self, e),
+            // Said even when its ask is gone: it is the end of a publication.
+            FanoutUpdate::Picked(id, result) => {
+                self.ended(id);
+                match result {
+                    Ok((info, url)) => {
+                        self.notice = format!("Published {url}");
+                        self.upsert(info);
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
+            FanoutUpdate::Discarded(id, result) => {
+                let mine = self.ended(id);
+                match result {
+                    Ok(info) => {
+                        if mine {
+                            self.notice.clear();
+                        }
+                        self.upsert(info);
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
         }
     }
 
@@ -269,10 +321,13 @@ impl FanoutStudio {
         };
         match code {
             KeyCode::Char('y') if !ask.token.is_empty() && self.busy.is_none() => {
-                self.busy = Some(match ask.pick {
-                    true => "Publishing... (it can take minutes; the daemon goes on)",
-                    false => "Discarding...",
-                });
+                self.busy = Some((
+                    ask.id,
+                    match ask.pick {
+                        true => "Publishing... (it can take minutes; the daemon goes on)",
+                        false => "Discarding...",
+                    },
+                ));
                 match ask.pick {
                     true => FanoutEffect::ConfirmPick(ask.token.clone()),
                     false => FanoutEffect::ConfirmDiscard(ask.token.clone()),
@@ -399,6 +454,7 @@ impl FanoutStudio {
     fn asking(&mut self, pick: bool, attempts: Vec<u8>, wait: &str) {
         self.notice.clear();
         self.ask = Some(Ask {
+            id: ASKS.fetch_add(1, Ordering::Relaxed),
             pick,
             attempts,
             text: vec![wait.into()],
@@ -529,7 +585,7 @@ impl FanoutStudio {
             })
             .collect();
         let checks = self.checks.trim();
-        self.busy = Some("Starting...");
+        self.busy = Some((0, "Starting..."));
         self.notice.clear();
         FanoutEffect::Start(FanoutStartForm {
             task: self.task.clone(),
@@ -554,7 +610,7 @@ impl FanoutStudio {
         let width = usize::from(inner.width);
         let plain = |text: &str| fit(&clean(text, ascii), width);
         let (mut body, selected, hints) = self.body(inner.width, ascii);
-        let status = self.busy.map(str::to_owned).unwrap_or(self.notice.clone());
+        let status = self.busy.map_or(self.notice.clone(), |(_, b)| b.to_owned());
         let room = usize::from(inner.height).saturating_sub(2);
         // Keep the selected row on the screen.
         let skip = selected.map_or(0, |s| (s + 1).saturating_sub(room));
@@ -849,7 +905,10 @@ mod tests {
         );
         // Nothing to confirm before the preview arrives.
         assert_eq!(key(&mut studio, KeyCode::Char('y')), FanoutEffect::Stay);
-        studio.apply(FanoutUpdate::PickPreview(Ok((draft(), "token".into()))));
+        studio.apply(FanoutUpdate::PickPreview(
+            studio.ask_id(),
+            Ok((draft(), "token".into())),
+        ));
         assert_eq!(studio.asked(), Some(&[1][..]));
         assert_eq!(
             key(&mut studio, KeyCode::Char('y')),
@@ -863,7 +922,10 @@ mod tests {
             key(&mut studio, KeyCode::Char('p')),
             FanoutEffect::PreviewPick(2)
         );
-        studio.apply(FanoutUpdate::PickPreview(Ok((draft(), "token".into()))));
+        studio.apply(FanoutUpdate::PickPreview(
+            studio.ask_id(),
+            Ok((draft(), "token".into())),
+        ));
         assert_eq!(key(&mut studio, KeyCode::Esc), FanoutEffect::Stay);
         assert_eq!(studio.asked(), None);
         assert_eq!(key(&mut studio, KeyCode::Char('y')), FanoutEffect::Stay);
@@ -896,10 +958,10 @@ mod tests {
             key(&mut studio, KeyCode::Char('X')),
             FanoutEffect::PreviewDiscard(vec![])
         );
-        studio.apply(FanoutUpdate::DiscardPreview(Ok((
-            vec![item.clone()],
-            "t".into(),
-        ))));
+        studio.apply(FanoutUpdate::DiscardPreview(
+            studio.ask_id(),
+            Ok((vec![item.clone()], "t".into())),
+        ));
         assert_eq!(key(&mut studio, KeyCode::Esc), FanoutEffect::Stay);
         assert_eq!(key(&mut studio, KeyCode::Char('y')), FanoutEffect::Stay);
         key(&mut studio, KeyCode::Char('j'));
@@ -908,7 +970,10 @@ mod tests {
             FanoutEffect::PreviewDiscard(vec![2])
         );
         assert_eq!(studio.asked(), Some(&[2][..]));
-        studio.apply(FanoutUpdate::DiscardPreview(Ok((vec![item], "t".into()))));
+        studio.apply(FanoutUpdate::DiscardPreview(
+            studio.ask_id(),
+            Ok((vec![item], "t".into())),
+        ));
         assert!(
             studio
                 .body(80, true)
@@ -922,6 +987,63 @@ mod tests {
         );
         let control = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         assert_eq!(studio.handle_key(control('\\')), FanoutEffect::Close);
+    }
+
+    #[test]
+    fn an_ask_takes_only_its_own_answers() {
+        let mut studio = FanoutStudio::new(vec!["claude".into()], vec![], vec![]);
+        studio.show(info());
+        key(&mut studio, KeyCode::Char('p'));
+        let first = studio.ask_id();
+        key(&mut studio, KeyCode::Esc);
+        key(&mut studio, KeyCode::Char('j'));
+        key(&mut studio, KeyCode::Char('p'));
+        let second = studio.ask_id();
+        // Attempt 1's preview, late: not attempt 2's.
+        studio.apply(FanoutUpdate::PickPreview(first, Ok((draft(), "t1".into()))));
+        assert_eq!(key(&mut studio, KeyCode::Char('y')), FanoutEffect::Stay);
+        studio.apply(FanoutUpdate::PickPreview(first, Err("conflict: x".into())));
+        assert_eq!(studio.asked(), Some(&[2][..]));
+        // Nor a discard's, empty or not.
+        key(&mut studio, KeyCode::Esc);
+        key(&mut studio, KeyCode::Char('X'));
+        let discard = studio.ask_id();
+        key(&mut studio, KeyCode::Esc);
+        key(&mut studio, KeyCode::Char('p'));
+        let pick = studio.ask_id();
+        studio.apply(FanoutUpdate::DiscardPreview(
+            discard,
+            Ok((vec![], "t".into())),
+        ));
+        studio.apply(FanoutUpdate::DiscardPreview(pick, Ok((vec![], "t".into()))));
+        assert_eq!(studio.asked(), Some(&[2][..]));
+        assert!(studio.notice.is_empty());
+        assert_ne!(second, pick);
+        studio.apply(FanoutUpdate::PickPreview(pick, Ok((draft(), "t2".into()))));
+        assert_eq!(
+            key(&mut studio, KeyCode::Char('y')),
+            FanoutEffect::ConfirmPick("t2".into())
+        );
+
+        // Publishing: another answer does not end it, its own does.
+        let mut fanout = info();
+        studio.apply(FanoutUpdate::Done(Err("conflict: late".into())));
+        studio.apply(FanoutUpdate::Discarded(
+            discard,
+            Err("git_failed: x".into()),
+        ));
+        studio.apply(FanoutUpdate::PickPreview(pick, Err("late".into())));
+        assert!(
+            studio
+                .busy
+                .is_some_and(|(_, b)| b.starts_with("Publishing"))
+        );
+        assert_eq!(key(&mut studio, KeyCode::Char('p')), FanoutEffect::Stay);
+        fanout.state = FanoutState::Picked;
+        let url = "https://github.com/o/r/pull/1".to_owned();
+        studio.apply(FanoutUpdate::Picked(pick, Ok((fanout, url))));
+        assert!(studio.busy.is_none() && studio.asked().is_none());
+        assert_eq!(studio.notice, "Published https://github.com/o/r/pull/1");
     }
 
     #[test]

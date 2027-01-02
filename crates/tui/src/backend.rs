@@ -2010,7 +2010,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else {
             // A publication outlives the view: say how it ended.
             for update in fanout_rx.try_iter() {
-                if let crate::fanout::FanoutUpdate::Picked(result) = update {
+                if let crate::fanout::FanoutUpdate::Picked(_, result) = update {
                     needs_draw = true;
                     state.status_message = Some(match result {
                         Ok((_, url)) => format!("fan-out published {url}"),
@@ -2191,6 +2191,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 // After the key, which may have chosen another fan-out.
                 let shown = studio.shown().map(|f| (f.fanout, f.workspace.clone()));
                 let id = shown.as_ref().map(|(id, _)| *id).unwrap_or_default();
+                // The answers of a pick or discard come back to this ask only.
+                let ask = studio.ask_id();
                 match effect {
                     E::Stay => {}
                     E::Close => {
@@ -2212,24 +2214,33 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             show_worktree_changes(&runtime_dir, &mut state, Path::new(&path));
                         }
                     }
-                    E::PreviewPick(n) => spawn(socket, tx, U::PickPreview, move |c, until| {
-                        call::pick_preview(c, id, n, call::Wanted::default(), until)
-                    }),
+                    E::PreviewPick(n) => spawn(
+                        socket,
+                        tx,
+                        move |r| U::PickPreview(ask, r),
+                        move |c, until| {
+                            call::pick_preview(c, id, n, call::Wanted::default(), until)
+                        },
+                    ),
                     E::ConfirmPick(token) => {
                         if let Some(&[n]) = studio.asked() {
-                            crate::fanout::publish(socket, tx, id, n, token);
+                            crate::fanout::publish(socket, tx, id, n, (ask, token));
                         }
                     }
-                    E::PreviewDiscard(attempts) => {
-                        spawn(socket, tx, U::DiscardPreview, move |c, until| {
-                            call::discard_preview(c, id, &attempts, until)
-                        })
-                    }
+                    E::PreviewDiscard(attempts) => spawn(
+                        socket,
+                        tx,
+                        move |r| U::DiscardPreview(ask, r),
+                        move |c, until| call::discard_preview(c, id, &attempts, until),
+                    ),
                     E::ConfirmDiscard(token) => {
                         let attempts = studio.asked().unwrap_or_default().to_vec();
-                        spawn(socket, tx, U::Done, move |c, until| {
-                            call::discard(c, id, &attempts, &token, until)
-                        })
+                        spawn(
+                            socket,
+                            tx,
+                            move |r| U::Discarded(ask, r),
+                            move |c, until| call::discard(c, id, &attempts, &token, until),
+                        )
                     }
                     E::Cancel => spawn(socket, tx, U::Done, move |c, until| {
                         call::cancel(c, id, until)
