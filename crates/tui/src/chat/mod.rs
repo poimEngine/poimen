@@ -585,6 +585,87 @@ impl Chat {
     }
 
     /// Whether something changed.
+    pub(crate) fn export_persisted(
+        &self,
+        shell_hidden: bool,
+        focused_chat: bool,
+    ) -> Option<crate::persistence::PersistedChatWorkspace> {
+        let mut spots = self.spots.clone();
+        let (active_thread, presentation) = match &self.talk {
+            Some(talk) => {
+                if let Some(spot) = talk.spot {
+                    spots.insert(talk.thread, spot);
+                }
+                let pres = match talk.presentation {
+                    Presentation::Terminal => "terminal",
+                    Presentation::Chat => "chat",
+                };
+                (Some(talk.thread), pres)
+            }
+            None => (None, "terminal"),
+        };
+        let drafts: BTreeMap<Uuid, crate::persistence::PersistedDraft> = self
+            .drafts
+            .iter()
+            .filter(|(_, d)| !d.text.is_empty())
+            .map(|(&id, d)| {
+                (
+                    id,
+                    crate::persistence::PersistedDraft {
+                        text: d.text.clone(),
+                        at: d.at,
+                    },
+                )
+            })
+            .collect();
+        if active_thread.is_none() && spots.is_empty() && drafts.is_empty() {
+            return None;
+        }
+        Some(crate::persistence::PersistedChatWorkspace {
+            workspace: self.workspace.clone(),
+            active_thread,
+            presentation: presentation.to_string(),
+            shell_hidden,
+            focused_chat,
+            spots,
+            drafts,
+        })
+    }
+
+    pub(crate) fn restore_persisted(
+        &mut self,
+        thread: Option<Uuid>,
+        presentation: &str,
+        spots: BTreeMap<Uuid, (usize, usize)>,
+        drafts: BTreeMap<Uuid, crate::persistence::PersistedDraft>,
+    ) {
+        for (id, spot) in spots {
+            self.spots.insert(id, spot);
+        }
+        for (id, draft) in drafts {
+            if !draft.text.is_empty() {
+                let at = draft.clamped_cursor();
+                self.drafts.insert(
+                    id,
+                    Draft {
+                        text: draft.text,
+                        at,
+                    },
+                );
+            }
+        }
+        if let Some(id) = thread {
+            self.enter(id, Mode::Read);
+            if let Some(talk) = self.talk.as_mut() {
+                talk.presentation = if presentation == "chat" {
+                    Presentation::Chat
+                } else {
+                    Presentation::Terminal
+                };
+            }
+        }
+    }
+
     pub(crate) fn pending_attention_items(&self) -> Vec<crate::attention::ChatAttentionSignal> {
         let Some(talk) = &self.talk else {
             return Vec::new();

@@ -145,13 +145,42 @@ impl ChatDock {
         Ok(())
     }
 
+    pub(crate) fn export_persisted(&self) -> Vec<crate::persistence::PersistedChatWorkspace> {
+        self.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, chat)| chat.open)
+            .filter_map(|(i, chat)| chat.export_persisted(self.shell_hidden, self.focus == Some(i)))
+            .collect()
+    }
+
+    pub(crate) fn restore_persisted(
+        &mut self,
+        saved: &crate::persistence::PersistedChatWorkspace,
+        cwd: PathBuf,
+        config: &poimen_config::Config,
+    ) {
+        self.browse(saved.workspace.clone(), cwd, config, None);
+        if let Some(i) = self.focus {
+            self.chats[i].restore_persisted(
+                saved.active_thread,
+                &saved.presentation,
+                saved.spots.clone(),
+                saved.drafts.clone(),
+            );
+            self.shell_hidden = saved.shell_hidden;
+            if !saved.focused_chat && !self.shell_hidden {
+                self.focus = None;
+            }
+        }
+    }
+
     pub(crate) fn pending_attention_items(&self) -> Vec<crate::attention::ChatAttentionSignal> {
         self.chats
             .iter()
             .flat_map(Chat::pending_attention_items)
             .collect()
     }
-
     pub(crate) fn tick(&mut self) -> bool {
         let mut changed = false;
         for chat in &mut self.chats {
