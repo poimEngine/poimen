@@ -1931,7 +1931,7 @@ fn the_queue_a_correction_and_a_form_from_the_terminal() {
     tui.escape("n new");
     tui.see("[asks you]");
     tui.press("k");
-    tui.see("> [asks you]");
+    tui.see("> talk (question)");
     tui.press("\r");
     tui.see("! The agent asks: Which?");
     tui.press("a");
