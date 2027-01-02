@@ -446,7 +446,9 @@ pub enum ChangesUpdate {
     },
     Mutated {
         generation: u64,
+        list_generation: u64,
         message: String,
+        list_result: Result<Vec<WorktreeChangesGroup>, String>,
     },
 }
 
@@ -595,7 +597,11 @@ impl ChangesLoader {
         stage: bool,
     ) {
         self.mutate_gen = self.mutate_gen.wrapping_add(1);
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.diff_gen = self.diff_gen.wrapping_add(1);
         let generation = self.mutate_gen;
+        let list_generation = self.list_gen;
+        let cwd = self.last_cwd.clone();
         let label = item.display_path();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -605,9 +611,14 @@ impl ChangesLoader {
                 Ok(()) => format!("unstaged {label}"),
                 Err(e) => e,
             };
+            // Refresh the list atomically in the same worker so the updated index version
+            // lands on screen together with the status message (no stale-version window).
+            let list_result = collect_worktree_changes(&socket, &workspace, &cwd);
             let _ = tx.send(ChangesUpdate::Mutated {
                 generation,
+                list_generation,
                 message,
+                list_result,
             });
         });
     }
@@ -704,13 +715,43 @@ impl ChangesLoader {
             }
             ChangesUpdate::Mutated {
                 generation,
+                list_generation,
                 message,
+                list_result,
             } => {
                 if generation != self.mutate_gen {
                     return (false, false, false, None);
                 }
                 self.diff_cache.clear();
-                (true, false, true, Some(message))
+                if list_generation != self.list_gen {
+                    return (true, false, false, Some(message));
+                }
+                view.loading = false;
+                match list_result {
+                    Ok(groups) => {
+                        *change_groups = groups;
+                        let total = flatten_change_items(change_groups).len();
+                        if total == 0 {
+                            *overlay_selected = 0;
+                            selected_diff_lines.clear();
+                            view.diff_loading = false;
+                            view.diff_scroll = 0;
+                            return (true, false, false, Some(message));
+                        }
+                        if *overlay_selected >= total {
+                            *overlay_selected = total - 1;
+                        }
+                        (true, true, false, Some(message))
+                    }
+                    Err(error) => {
+                        change_groups.clear();
+                        *overlay_selected = 0;
+                        *selected_diff_lines = vec![error];
+                        view.diff_loading = false;
+                        view.diff_scroll = 0;
+                        (true, false, false, Some(message))
+                    }
+                }
             }
         }
     }
