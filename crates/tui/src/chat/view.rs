@@ -140,6 +140,7 @@ pub(crate) fn draw(
     accent: Color,
     focused: bool,
 ) {
+    chat.mouse_hits.clear();
     frame.render_widget(Clear, area);
     if area.width < 20 || area.height < 6 {
         frame.render_widget(Paragraph::new("Too small"), area);
@@ -158,6 +159,17 @@ pub(crate) fn draw(
         Line::from(text + &" ".repeat(rest)).style(bar)
     };
     frame.render_widget(Paragraph::new(padded(header(chat))), row(0));
+    if chat.talk.as_ref().is_some_and(|t| {
+        t.panel.is_none()
+            && matches!(t.mode, Mode::Read | Mode::Write)
+            && t.editing.is_none()
+            && t.handoff.is_none()
+    }) {
+        chat.mouse_hits.push((
+            Rect::new(area.x, area.y, 22u16.min(area.width), 1),
+            ChatHit::TogglePresentation,
+        ));
+    }
     let hint = match (&chat.offline, chat.note.is_empty()) {
         (Some(_), _) => " The daemon does not answer. Trying again".into(),
         (None, _) if chat.help => " Press any key to return".into(),
@@ -176,8 +188,10 @@ pub(crate) fn draw(
         frame.render_widget(Paragraph::new(help.collect::<Vec<_>>()), body);
         return;
     }
+    let mut hits = Vec::new();
     let Some(talk) = &mut chat.talk else {
-        frame.render_widget(Paragraph::new(list(chat, body)), body);
+        frame.render_widget(Paragraph::new(list(chat, body, &mut hits)), body);
+        chat.mouse_hits.extend(hits);
         return;
     };
     let files = chat.files.get(&talk.thread).map_or(&[][..], Vec::as_slice);
@@ -199,7 +213,7 @@ pub(crate) fn draw(
             let first = (at + 3).saturating_sub(body.height as usize) as u16;
             frame.render_widget(Paragraph::new(lines).scroll((first, 0)), body);
         }
-        Mode::Answer { .. } => card(frame, talk, body, strong),
+        Mode::Answer { .. } => card(frame, talk, body, strong, &mut hits),
         Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
         Mode::Access(at) => access(frame, talk, at, body, strong),
         Mode::Usage { ref mut top } => {
@@ -344,9 +358,12 @@ pub(crate) fn draw(
                 files,
                 sending: chat.sending.get(&talk.thread),
             };
-            conversation(frame, talk, composer, body, ascii, strong, focused);
+            conversation(
+                frame, talk, composer, body, ascii, strong, focused, &mut hits,
+            );
         }
     }
+    chat.mouse_hits.extend(hits);
 }
 
 fn pick(text: String, selected: bool) -> Line<'static> {
@@ -515,7 +532,7 @@ const SETUP: &[&str] = &[
     "Then open :chat again.",
 ];
 
-fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
+fn list(chat: &Chat, body: Rect, hits: &mut Vec<(Rect, ChatHit)>) -> Vec<Line<'static>> {
     let Some(all) = &chat.threads else {
         return vec![Line::from("Loading")];
     };
@@ -533,7 +550,11 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let height = body.height as usize;
     let first = now.unwrap_or(0).saturating_sub(height.saturating_sub(1));
     let shown = all.iter().enumerate().skip(first).take(height);
-    let lines = shown.map(|(at, info)| {
+    let lines = shown.enumerate().map(|(row_idx, (at, info))| {
+        hits.push((
+            Rect::new(body.x, body.y.saturating_add(row_idx as u16), body.width, 1),
+            ChatHit::SelectThread(info.thread),
+        ));
         let selected = Some(at) == now;
         let limit = info.limit.as_ref();
         let limited = limit.is_some_and(|l| matches!(&*l.state, "waiting" | "scheduled"));
@@ -542,13 +563,26 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
             0 => format!("[{}]", state(info)),
             _ => "[asks you]".into(),
         };
-        let vendor = info.vendor.as_deref().map(line).unwrap_or_default();
+        let vendor = info
+            .vendor
+            .as_deref()
+            .map(|v| crate::workspace_tree::canonical_provider_name(&line(v)))
+            .unwrap_or_default();
         let vendor = fit(&vendor, 14);
-        let start = format!("{} {state:<11} ", if selected { ">" } else { " " });
-        let room = (body.width as usize).saturating_sub(start.len() + width(&vendor) + 2);
-        let title = fit(&title(info), room);
-        let gap = " ".repeat(room.saturating_sub(width(&title)) + 1);
-        pick(format!("{start}{title}{gap}{vendor}"), selected)
+        let vendor_tag = if vendor.is_empty() {
+            String::new()
+        } else {
+            format!(" ({vendor})")
+        };
+        // Contract `00` Rules 9 & 10: thread identity + product provider on the left, status trailing on the right.
+        let lead = format!("{} ", if selected { ">" } else { " " });
+        let trailing = format!(" {state}");
+        let left_room = (body.width as usize).saturating_sub(lead.len() + width(&trailing));
+        let title_room = left_room.saturating_sub(width(&vendor_tag));
+        let title = fit(&title(info), title_room);
+        let left = format!("{lead}{title}{vendor_tag}");
+        let gap = " ".repeat((body.width as usize).saturating_sub(width(&left) + width(&trailing)));
+        pick(format!("{left}{gap}{trailing}"), selected)
     });
     lines.collect()
 }
@@ -559,6 +593,7 @@ struct Composer<'a> {
     sending: Option<&'a String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conversation(
     frame: &mut Frame<'_>,
     talk: &mut Talk,
@@ -567,6 +602,7 @@ fn conversation(
     ascii: bool,
     strong: Style,
     focused: bool,
+    hits: &mut Vec<(Rect, ChatHit)>,
 ) {
     let columns = body.width as usize;
     let Composer {
@@ -631,16 +667,34 @@ fn conversation(
         let rows = (rows as u16).min(body.height - at);
         Rect::new(body.x, body.y + at, body.width, rows)
     };
-    let text = transcript(talk, columns, height, strong);
+    let has_request_note = !talk.requests.is_empty();
+    let text = transcript(talk, columns, height, strong, body, hits);
     frame.render_widget(Paragraph::new(text), part(0, height));
     let count = notes.len();
-    frame.render_widget(Paragraph::new(notes), part(height, count));
+    let notes_rect = part(height, count);
+    if has_request_note && notes_rect.height > 0 {
+        hits.push((
+            Rect::new(notes_rect.x, notes_rect.y, notes_rect.width, 1),
+            ChatHit::OpenRequest,
+        ));
+    }
+    frame.render_widget(Paragraph::new(notes), notes_rect);
     if tall == 0 {
+        if talk.mode == Mode::Read && body.height > 0 {
+            hits.push((
+                Rect::new(body.x, body.y + body.height - 1, body.width, 1),
+                ChatHit::FocusComposer,
+            ));
+        }
         return;
     }
     let edge = if ascii { "-" } else { "\u{2500}" };
     let at = height + count;
     frame.render_widget(Paragraph::new(edge.repeat(columns)), part(at, 1));
+    let composer_rect = part(at + 1, tall);
+    if composer_rect.height > 0 {
+        hits.push((composer_rect, ChatHit::FocusComposer));
+    }
     let first = (cursor + 1).saturating_sub(tall);
     let shown = written.into_iter().skip(first).take(tall);
     let shown: Vec<_> = shown
@@ -661,7 +715,14 @@ fn conversation(
     }
 }
 
-fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> Vec<Line<'static>> {
+fn transcript(
+    talk: &mut Talk,
+    columns: usize,
+    height: usize,
+    strong: Style,
+    body: Rect,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) -> Vec<Line<'static>> {
     talk.lay_out(columns);
     let total: usize = talk.items.iter().map(|i| i.rows.len()).sum();
     if total == 0 {
@@ -679,11 +740,12 @@ fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> 
     let first = cursor.map_or(last, |c| c.saturating_sub(height / 2).min(last));
     let mut out = vec![];
     let mut at = 0;
-    for item in &talk.items {
+    for (item_idx, item) in talk.items.iter().enumerate() {
         if at + item.rows.len() <= first {
             at += item.rows.len();
             continue;
         }
+        let start_y = out.len();
         for (row, text) in item.rows.iter().enumerate() {
             if at >= first && out.len() < height {
                 let style = match () {
@@ -696,6 +758,18 @@ fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> 
                 out.push(Line::from(text.to_owned()).style(style));
             }
             at += 1;
+        }
+        let rows_drawn = out.len().saturating_sub(start_y);
+        if rows_drawn > 0 {
+            hits.push((
+                Rect::new(
+                    body.x,
+                    body.y.saturating_add(start_y as u16),
+                    body.width,
+                    rows_drawn as u16,
+                ),
+                ChatHit::ClickItem(item_idx),
+            ));
         }
         if out.len() >= height {
             break;
@@ -799,7 +873,13 @@ fn queue(frame: &mut Frame<'_>, talk: &Talk, at: usize, body: Rect, strong: Styl
 }
 
 /// A request with all its words, and what the user can answer.
-fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
+fn card(
+    frame: &mut Frame<'_>,
+    talk: &mut Talk,
+    body: Rect,
+    strong: Style,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) {
     let columns = body.width as usize;
     let Mode::Answer {
         request,
@@ -851,7 +931,11 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
                     key.to_string()
                 };
                 let name = format!("{key} {}{note}", line(&option.name));
-                answers.push((name, *choice == Some(Choice::Option(at))));
+                answers.push((
+                    name,
+                    *choice == Some(Choice::Option(at)),
+                    Choice::Option(at),
+                ));
             }
         }
         Ask::Question { message, .. } => {
@@ -884,16 +968,18 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
         }
     }
     let reject = *choice == Some(Choice::Reject);
-    answers.push(("x Reject, only this time".into(), reject));
-    let mut below = vec![];
+    answers.push(("x Reject, only this time".into(), reject, Choice::Reject));
+    let mut below: Vec<(Line<'static>, Choice)> = vec![];
     let mut chosen = 0;
-    for (name, selected) in answers {
+    for (name, selected, ans_choice) in answers {
         let style = match selected {
             true => plain.add_modifier(Modifier::REVERSED),
             false => plain,
         };
         let mark = if selected { "> " } else { "  " };
-        below.extend(wrapped(&format!("{mark}{name}"), style));
+        for l in wrapped(&format!("{mark}{name}"), style) {
+            below.push((l, ans_choice));
+        }
         if selected {
             chosen = below.len();
         }
@@ -911,7 +997,20 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     let mut out: Vec<_> = text.into_iter().skip(*top).take(above).collect();
     out.resize(above, Line::default());
     out.push(Line::from(edge).style(strong));
-    out.extend(below.into_iter().skip(skip).take(options));
+    let opt_start_y = body.y.saturating_add(out.len() as u16);
+    for (row_idx, (line_item, ans_choice)) in below.into_iter().skip(skip).take(options).enumerate()
+    {
+        hits.push((
+            Rect::new(
+                body.x,
+                opt_start_y.saturating_add(row_idx as u16),
+                body.width,
+                1,
+            ),
+            ChatHit::SelectAnswer(ans_choice),
+        ));
+        out.push(line_item);
+    }
     frame.render_widget(Paragraph::new(out), body);
 }
 

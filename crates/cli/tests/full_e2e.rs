@@ -1076,8 +1076,8 @@ wireguard_iface = "wg0"
 
     writer.write_all(b"P").unwrap();
     writer.flush().unwrap();
-    wait_screen_contains(&rx, &mut screen, "feature-flow");
-    wait_screen_contains(&rx, &mut screen, "Delegation Tree");
+    wait_screen_contains(&rx, &mut screen, "Patterns Studio");
+    wait_screen_contains(&rx, &mut screen, "agentcoder");
 
     writer.write_all(b"T").unwrap();
     writer.flush().unwrap();

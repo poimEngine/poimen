@@ -144,6 +144,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         history: None,
         selection: None,
         attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     }
 }

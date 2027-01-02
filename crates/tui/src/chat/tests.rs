@@ -1565,3 +1565,83 @@ fn an_account_picker_revalidates_ownership_before_delivering_a_draft() {
     assert_eq!(chat.drafts[&thread].text, "held draft");
     assert!(orders.try_recv().is_err());
 }
+
+#[test]
+fn chat_left_click_opens_threads_folds_tools_toggles_presentation_and_focuses_composer() {
+    let (mut chat, _orders) = chat();
+    let t1 = Uuid::now_v7();
+    let t2 = Uuid::now_v7();
+    let mut first = info(t1);
+    first.title = "Auth refactor".into();
+    first.vendor = Some("Anthropic".into());
+    let mut second = info(t2);
+    second.title = "Fix daemon".into();
+    second.vendor = Some("OpenAI".into());
+    chat.apply(Update::Threads(vec![first, second]));
+    let list_screen = screen(&mut chat);
+
+    // Rule 9 & 10: product names only, status trailing on right of thread list rows.
+    assert!(
+        !list_screen.contains("Anthropic") && !list_screen.contains("OpenAI"),
+        "{list_screen}"
+    );
+    assert!(
+        list_screen.contains("Auth refactor (Claude)")
+            && list_screen.contains("Fix daemon (Codex)"),
+        "{list_screen}"
+    );
+    let auth_line = list_screen
+        .lines()
+        .find(|l| l.contains("Auth refactor"))
+        .unwrap();
+    assert!(
+        auth_line.find("Auth refactor").unwrap() < auth_line.find("[working]").unwrap(),
+        "status must trail thread title: {auth_line:?}"
+    );
+
+    let click = |column, row| {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+
+    // Click row 2 (second thread): first click selects, second click enters thread.
+    chat.event(&click(10, 2));
+    assert_eq!(chat.selected, Some(t2));
+    assert!(chat.talk.is_none());
+    chat.event(&click(10, 2));
+    assert_eq!(chat.talk.as_ref().map(|t| t.thread), Some(t2));
+
+    // Populate a foldable tool result, render, and click it to unfold and refold.
+    let turn = Uuid::now_v7();
+    news(
+        &mut chat,
+        turn,
+        said("tool", ItemKind::ToolResult, "line 1\nline 2\nline 3"),
+        vec![],
+    );
+    let _ = screen(&mut chat);
+    assert!(!chat.talk.as_ref().unwrap().items[0].open);
+    chat.event(&click(5, 1));
+    assert!(chat.talk.as_ref().unwrap().items[0].open);
+    let _ = screen(&mut chat);
+    chat.event(&click(5, 1));
+    assert!(!chat.talk.as_ref().unwrap().items[0].open);
+
+    // Click header presentation toggle switches Terminal <-> Chat.
+    assert_eq!(
+        chat.talk.as_ref().unwrap().presentation,
+        Presentation::Terminal
+    );
+    chat.event(&click(4, 0));
+    assert_eq!(chat.talk.as_ref().unwrap().presentation, Presentation::Chat);
+
+    // Click bottom of body focuses composer (`Mode::Write`).
+    let _ = screen(&mut chat);
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+    chat.event(&click(5, 22));
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Write);
+}

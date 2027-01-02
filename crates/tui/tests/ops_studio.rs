@@ -324,3 +324,94 @@ fn ops_studio_tasks_runs_live_diagram_and_events_at_80x24_and_140x40() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ops_studio_supports_mouse_clicks_and_wheel_across_tabs_and_board() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("poimen-ops-mouse-{}-{nonce}", std::process::id()));
+    let cfg_root = root.join("cfg");
+    let cwd = root.join("proj");
+    make_dir(&cfg_root);
+    make_dir(&cwd);
+
+    let cfg = Config::default();
+    let ws: WorkspaceId = "w1".parse().unwrap();
+    let mut ops = OpsStudio::open(OpsTab::Tasks, ws, &cfg_root, &cwd, &cfg);
+    ops.set_tasks(
+        vec![
+            json!({"id": 1, "uid": "u1", "title": "First", "state": "new"}),
+            json!({"id": 2, "uid": "u2", "title": "Second", "state": "in_run"}),
+        ],
+        serde_json::Value::Null,
+    );
+    ops.set_runs(
+        vec![
+            json!({"run_uid": "r1", "pattern_name": "p1", "state": "running"}),
+            json!({"run_uid": "r2", "pattern_name": "p2", "state": "done"}),
+        ],
+        serde_json::Value::Null,
+    );
+
+    let _ = render_text(&ops, 120, 32, true);
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // Wheel down selects second task.
+    assert!(matches!(
+        ops.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 5)),
+        OpsEffect::Refresh
+    ));
+    assert_eq!(ops.selected_task, 1);
+
+    // Clicking first task row selects task 0.
+    assert!(matches!(
+        ops.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 2)),
+        OpsEffect::Refresh
+    ));
+    assert_eq!(ops.selected_task, 0);
+
+    // Switch to board and click column 1 ("In Run") selects column 1.
+    ops.handle_key(key(KeyCode::Char('b')));
+    let _ = render_text(&ops, 120, 32, true);
+    let _ = ops.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 35, 3));
+    assert_eq!(ops.board_col, 1);
+
+    // Clicking `2:Runs` in the top border switches to Runs tab.
+    let rendered = render_text(&ops, 120, 32, true);
+    let top_line = rendered.lines().next().unwrap();
+    let runs_col = top_line.find("2:Runs").expect("2:Runs in header") as u16;
+    assert!(matches!(
+        ops.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            runs_col + 1,
+            0
+        )),
+        OpsEffect::Refresh
+    ));
+    assert_eq!(ops.tab, OpsTab::Runs);
+
+    // Clicking `Esc:close` closes OpsStudio.
+    let rendered = render_text(&ops, 120, 32, true);
+    let top_line = rendered.lines().next().unwrap();
+    let close_col = top_line.find("Esc:close").expect("Esc:close in header") as u16;
+    assert!(matches!(
+        ops.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close_col + 1,
+            0
+        )),
+        OpsEffect::Close
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

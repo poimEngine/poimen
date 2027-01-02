@@ -11,7 +11,9 @@ mod panel;
 pub(crate) mod text;
 mod view;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use files::Attachment;
 use form::{Form, Step};
 use link::{Link, Watch};
@@ -267,6 +269,17 @@ impl Order {
     }
 }
 
+/// Clickable regions recorded during `view::draw` for left-click mouse interaction (#645).
+#[derive(Clone, Debug, PartialEq)]
+enum ChatHit {
+    TogglePresentation,
+    SelectThread(Uuid),
+    ClickItem(usize),
+    OpenRequest,
+    SelectAnswer(Choice),
+    FocusComposer,
+}
+
 enum Update {
     Native(
         Uuid,
@@ -472,6 +485,8 @@ pub(crate) struct Chat {
     open: bool,
     /// The columns and rows for the text, from the last time it was drawn.
     size: (usize, usize),
+    /// Clickable regions populated on each draw (`view::draw`).
+    mouse_hits: Vec<(ratatui::layout::Rect, ChatHit)>,
 }
 
 impl Chat {
@@ -499,6 +514,7 @@ impl Chat {
             help: false,
             open: false,
             size: (78, 20),
+            mouse_hits: Vec::new(),
         }
     }
 
@@ -988,14 +1004,108 @@ impl Chat {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(*key),
             Event::Paste(text) => self.paste(text),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollDown => self.scroll(true),
-                MouseEventKind::ScrollUp => self.scroll(false),
-                _ => {}
-            },
+            Event::Mouse(mouse) => return self.handle_mouse(*mouse),
             _ => {}
         }
         After::Stay
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> After {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll(true);
+                After::Stay
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll(false);
+                After::Stay
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.help {
+                    self.help = false;
+                    return After::Stay;
+                }
+                let hit = self
+                    .mouse_hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| {
+                        r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x.saturating_add(r.width)
+                            && mouse.row >= r.y
+                            && mouse.row < r.y.saturating_add(r.height)
+                    })
+                    .map(|(_, h)| h.clone());
+                let Some(hit) = hit else {
+                    return After::Stay;
+                };
+                match hit {
+                    ChatHit::TogglePresentation => self.key(KeyEvent::from(KeyCode::Tab)),
+                    ChatHit::SelectThread(thread) => {
+                        if self.talk.is_none() {
+                            if self.selected == Some(thread) {
+                                self.enter(thread, Mode::Read);
+                            } else {
+                                self.selected = Some(thread);
+                            }
+                        }
+                        After::Stay
+                    }
+                    ChatHit::ClickItem(idx) => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && idx < talk.items.len()
+                        {
+                            talk.spot = Some((idx, 0));
+                            if talk.items[idx].folds() {
+                                talk.items[idx].open = !talk.items[idx].open;
+                                talk.columns = 0;
+                            }
+                        }
+                        After::Stay
+                    }
+                    ChatHit::OpenRequest => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && let Some(first) = talk.requests.first()
+                        {
+                            talk.mode = Mode::Answer {
+                                request: first.request,
+                                choice: None,
+                                top: 0,
+                            };
+                        }
+                        After::Stay
+                    }
+                    ChatHit::SelectAnswer(chosen) => {
+                        let already = matches!(
+                            self.talk.as_ref().map(|t| &t.mode),
+                            Some(Mode::Answer { choice: Some(c), .. }) if *c == chosen
+                        );
+                        if already {
+                            return self.key(KeyEvent::from(KeyCode::Enter));
+                        }
+                        if let Some(Talk {
+                            mode: Mode::Answer { choice, .. },
+                            ..
+                        }) = self.talk.as_mut()
+                        {
+                            *choice = Some(chosen);
+                        }
+                        After::Stay
+                    }
+                    ChatHit::FocusComposer => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && talk.mode == Mode::Read
+                        {
+                            talk.mode = Mode::Write;
+                        }
+                        After::Stay
+                    }
+                }
+            }
+            _ => After::Stay,
+        }
     }
 
     /// Text from the clipboard. It never acts as keys.
