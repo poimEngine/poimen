@@ -48,7 +48,7 @@ const ENTRIES: &[Entry] = &[
     entry("Agents", "Manage skills", "skills", "agentes habilidades", "Review skills and toggle global availability."),
     entry("Agents", "Browse patterns", "patterns", "agentes patrones", "Inspect a team pattern before starting it."),
     entry("Agents", "Compare agents (fan-out)", "fanout", "agentes fanout compare comparar race paralelo multiagente", "Run one task on several agents in separate worktrees and compare results."),
-    entry("Agents", "Next agent needing attention", "attention", "next blocked waiting", "Jump to an agent waiting for input."),
+    entry("Agents", "Attention inbox", "attention", "inbox bandeja atencion next blocked waiting approvals", "Review approvals, questions, errors and finished agents across all workspaces."),
     entry("Agents", "Browse backlog", "backlog", "pending tasks todo", "Review pending work."),
     entry("Agents", "Inspect runs", "runs", "executions results", "Check execution status and results."),
     entry("Agents", "Browse events", "events", "topics activity", "Inspect events by topic."),

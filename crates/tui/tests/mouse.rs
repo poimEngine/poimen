@@ -123,6 +123,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         catalog_pending: None,
         history: None,
         selection: None,
+        attention: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)

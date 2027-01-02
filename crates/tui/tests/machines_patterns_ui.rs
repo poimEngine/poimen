@@ -202,6 +202,7 @@ fn hosts() -> ViewState {
         catalog_pending: None,
         history: None,
         selection: None,
+        attention: Default::default(),
         pattern_rows: builtin_patterns().values().cloned().collect(),
     }
 }

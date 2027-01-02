@@ -139,6 +139,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         catalog_pending: None,
         history: None,
         selection: None,
+        attention: Default::default(),
         pattern_rows: Vec::new(),
     }
 }

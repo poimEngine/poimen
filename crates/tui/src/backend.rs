@@ -762,6 +762,7 @@ struct MetaSnapshot {
     sessions: Vec<SessionSummary>,
     directory: Option<Directory>,
     seen: BTreeMap<SessionId, u64>,
+    reported_activity: BTreeMap<SessionId, poimen_protocol::SessionActivity>,
     waits: Vec<WaitInfo>,
 }
 
@@ -851,6 +852,7 @@ impl MetaPoller {
                             let waits = load_waits(conn, &sessions);
                             let directory = conn.pending_directory.take();
                             let seen = conn.seen.clone();
+                            let reported_activity = conn.reported_activity.clone();
                             cached_sessions = sessions.clone();
                             if snap_tx
                                 .send(MetaSnapshot {
@@ -858,6 +860,7 @@ impl MetaPoller {
                                     sessions,
                                     directory,
                                     seen,
+                                    reported_activity,
                                     waits,
                                 })
                                 .is_err()
@@ -1615,6 +1618,130 @@ fn notify_attention(s: &SessionSummary) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttentionActionKind {
+    Open,
+    Approve,
+    Reply,
+}
+
+fn refresh_attention_inbox(
+    state: &mut ViewState,
+    chat_docks: &BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock>,
+) {
+    let chat_signals: Vec<crate::attention::ChatAttentionSignal> = chat_docks
+        .values()
+        .flat_map(crate::chat::ChatDock::pending_attention_items)
+        .collect();
+    let work_waiting = if !state.work.workspace.is_empty()
+        && state.work.title.to_ascii_lowercase().contains("question")
+    {
+        Some((state.work.workspace.as_str(), state.work.title.as_str()))
+    } else {
+        None
+    };
+    state.attention.rebuild(
+        &state.sessions,
+        &state.unseen_attention,
+        &chat_signals,
+        work_waiting,
+        &state.pending,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_attention_item(
+    daemon: &mut DaemonConn,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    tracker: &mut ActivityTracker,
+    router: &mut InputRouter,
+    want_chat: &mut Option<(
+        Option<String>,
+        Option<poimen_protocol::v2::threads::ThreadAccount>,
+        Option<Uuid>,
+    )>,
+    work: &mut Option<crate::work::Console>,
+    runtime_dir: &Path,
+    active_cfg: &Config,
+    visible_index: usize,
+    kind: AttentionActionKind,
+) {
+    let Some(item) = state
+        .attention
+        .visible_items()
+        .get(visible_index)
+        .cloned()
+        .cloned()
+    else {
+        return;
+    };
+    match item.target {
+        crate::attention::AttentionTarget::PtySession(sid) => {
+            state.overlay = OverlayMode::None;
+            focus_session_anywhere(state, tab_layouts, sid, tracker);
+            router.focus = FocusMode::Pty;
+            state.status_message = Some(match kind {
+                AttentionActionKind::Approve => {
+                    format!("focused {sid} to review and approve prompt")
+                }
+                AttentionActionKind::Reply => format!("focused {sid} to reply"),
+                AttentionActionKind::Open => format!("jumped to attention {sid}"),
+            });
+        }
+        crate::attention::AttentionTarget::ChatThread {
+            workspace,
+            thread,
+            is_permission,
+        } => {
+            state.overlay = OverlayMode::None;
+            *want_chat = Some((Some(workspace), None, Some(thread)));
+            router.focus = FocusMode::Pty;
+            state.status_message = Some(match (kind, is_permission) {
+                (AttentionActionKind::Approve, true) => {
+                    "opened permission preview in chat to confirm".into()
+                }
+                (AttentionActionKind::Reply, _) => "opened chat thread to reply".into(),
+                _ => format!("opened chat thread {}", item.source),
+            });
+        }
+        crate::attention::AttentionTarget::WorkWorkspace { workspace } => {
+            let active_cwd = active_workspace_cwd(state);
+            let target_ws = workspace.parse().ok().or(state.active_workspace);
+            match crate::work::Console::open(
+                runtime_dir,
+                target_ws,
+                active_cwd,
+                active_cfg,
+                &[],
+                &mut state.work,
+            ) {
+                Ok(console) => {
+                    *work = Some(console);
+                    state.overlay = OverlayMode::Work;
+                    state.overlay_selected = 0;
+                }
+                Err(e) => {
+                    state.status_message = Some(e);
+                }
+            }
+        }
+        crate::attention::AttentionTarget::NetworkJoin { who } => {
+            state.overlay = OverlayMode::Machines;
+            state.network.tab = network::Tab::Requests;
+            refresh_network(daemon, state);
+            state.pending_confirm = Some(who);
+            state.overlay_selected = state.network.initial_row();
+            state.status_message = Some(match kind {
+                AttentionActionKind::Approve => {
+                    "review comparison code and confirm approval in Network".into()
+                }
+                _ => "opened pending network join request".into(),
+            });
+        }
+    }
+}
+
 fn focus_session_anywhere(
     state: &mut ViewState,
     tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
@@ -1852,6 +1979,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         catalog_pending: None,
         history: None,
         selection: None,
+        attention: Default::default(),
         pattern_rows: Vec::new(),
     };
     sync_selected_to_focused(&mut state);
@@ -2169,6 +2297,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 needs_draw = true;
             }
             daemon.seen = snap.seen;
+            daemon.reported_activity = snap.reported_activity;
 
             let focused_id = state.panes.focused();
             let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
@@ -2502,6 +2631,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.leader_seq = router.leader_seq.clone();
         state.command_input = router.command_line();
         state.filter_input = router.filter_input.clone();
+        {
+            let before_count = state.attention.active_count();
+            refresh_attention_inbox(&mut state, &chat_docks);
+            if state.attention.active_count() != before_count {
+                needs_draw = true;
+            }
+        }
 
         if needs_draw {
             if state.tree_selected > 0 && matches!(router.focus, FocusMode::Nav | FocusMode::Filter)
@@ -3458,6 +3594,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                                 None
                             }
+                            KeyCode::Char('S') if state.overlay == OverlayMode::Attention => {
+                                state.attention.toggle_show_snoozed();
+                                state.overlay_selected = 0;
+                                None
+                            }
                             KeyCode::Char('S') => {
                                 state.overlay = OverlayMode::Skills;
                                 state.overlay_selected = 0;
@@ -3648,6 +3789,74 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
                                 refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
                                 state.status_message = Some("refreshed tasks telemetry".into());
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Open,
+                                );
+                                None
+                            }
+                            KeyCode::Char('a') if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Approve,
+                                );
+                                None
+                            }
+                            KeyCode::Char('r') if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Reply,
+                                );
+                                None
+                            }
+                            KeyCode::Char('s') if state.overlay == OverlayMode::Attention => {
+                                if let Some((verb, who)) =
+                                    state.attention.toggle_snooze(state.overlay_selected)
+                                {
+                                    state.status_message = Some(format!("{verb}: {who}"));
+                                    let len = state.attention.visible_items().len();
+                                    if state.overlay_selected >= len && len > 0 {
+                                        state.overlay_selected = len - 1;
+                                    }
+                                }
+                                None
+                            }
+                            KeyCode::Char('!') if state.overlay == OverlayMode::Attention => {
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
                                 None
                             }
                             KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
@@ -4146,6 +4355,91 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 Some(HitAction::ToggleSidebar) => {
                                     needs_draw = true;
                                     Some(Action::ToggleSidebar)
+                                }
+                                Some(HitAction::SelectAttentionRow(idx)) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    state.overlay_selected = idx;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Open,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionApprove) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let idx = state.overlay_selected;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Approve,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionReply) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let idx = state.overlay_selected;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Reply,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionSnooze) => {
+                                    if let Some((verb, who)) =
+                                        state.attention.toggle_snooze(state.overlay_selected)
+                                    {
+                                        state.status_message = Some(format!("{verb}: {who}"));
+                                        let len = state.attention.visible_items().len();
+                                        if state.overlay_selected >= len && len > 0 {
+                                            state.overlay_selected = len - 1;
+                                        }
+                                    }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionToggleSnoozed) => {
+                                    state.attention.toggle_show_snoozed();
+                                    state.overlay_selected = 0;
+                                    needs_draw = true;
+                                    None
                                 }
                                 Some(HitAction::JumpNextAttention) => {
                                     needs_draw = true;
@@ -5280,12 +5574,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::JumpNextAttention => {
-                        if let Some(sid) = tracker.next_attention_session(state.panes.focused()) {
-                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
+                        if state.overlay == OverlayMode::Attention {
+                            state.overlay = OverlayMode::None;
                             router.focus = FocusMode::Pty;
-                            state.status_message = Some(format!("jumped to attention {sid}"));
                         } else {
-                            state.status_message = Some("no blocked/attention agents".to_string());
+                            state.pending = load_pending(&mut daemon);
+                            refresh_attention_inbox(&mut state, &chat_docks);
+                            state.overlay_selected = 0;
+                            state.overlay = OverlayMode::Attention;
                         }
                     }
                     Action::OpenRolesOverlay => {

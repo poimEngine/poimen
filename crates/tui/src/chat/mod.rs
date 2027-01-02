@@ -666,6 +666,36 @@ impl Chat {
         }
     }
 
+    pub(crate) fn pending_attention_items(&self) -> Vec<crate::attention::ChatAttentionSignal> {
+        let Some(talk) = &self.talk else {
+            return Vec::new();
+        };
+        let title = talk
+            .info
+            .as_ref()
+            .and_then(|i| (!i.title.trim().is_empty()).then(|| i.title.clone()))
+            .or_else(|| talk.vendor.clone())
+            .unwrap_or_else(|| "Chat thread".to_string());
+        talk.requests
+            .iter()
+            .filter(|r| r.state == "pending")
+            .map(|r| {
+                let (summary, is_permission) = match &r.ask {
+                    Ask::Permission { title, .. } => (title.clone(), true),
+                    Ask::Question { message, .. } => (message.clone(), false),
+                };
+                crate::attention::ChatAttentionSignal {
+                    workspace: self.workspace.clone(),
+                    thread: talk.thread,
+                    request: r.request,
+                    title: title.clone(),
+                    summary,
+                    is_permission,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn tick(&mut self) -> bool {
         let mut any = false;
         while let Some(update) = self.link.next() {
