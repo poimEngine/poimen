@@ -1,6 +1,425 @@
 {
   "$defs": {
+    "AttemptSpec": {
+      "additionalProperties": false,
+      "description": "Who makes one attempt.",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor"
+      ],
+      "type": "object"
+    },
     "Command": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            },
+            "cursor": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Cursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "deleted": {
+              "default": false,
+              "type": "boolean"
+            },
+            "limit": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "query",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "open",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "offset"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Uploads are connection-local. A new Begin discards the previous upload.",
+          "properties": {
+            "action": {
+              "const": "begin",
+              "type": "string"
+            },
+            "edit": {
+              "$ref": "#/$defs/Edit"
+            }
+          },
+          "required": [
+            "action",
+            "edit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "append",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "upload": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "upload",
+            "offset",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "save",
+              "type": "string"
+            },
+            "upload": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "upload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "rename",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "duplicate",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "delete",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "restore",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "changes",
+              "type": "string"
+            },
+            "after": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "limit": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "after",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "start",
+              "type": "string"
+            },
+            "binding_fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task_uid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "request_id",
+            "cwd",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "refresh",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "set_limits",
+              "type": "string"
+            },
+            "history_days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "history_days",
+            "max_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "storage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "collect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Command2": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -101,6 +520,25 @@
         }
       ]
     },
+    "Cursor": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "snapshot": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "snapshot",
+        "after"
+      ],
+      "type": "object"
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -141,6 +579,44 @@
         "from",
         "to",
         "input"
+      ],
+      "type": "object"
+    },
+    "Edit": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/Format"
+        },
+        "id": {
+          "description": "None for a new pattern. Updates require both fields.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "format"
       ],
       "type": "object"
     },
@@ -193,6 +669,18 @@
           },
           "type": "array"
         },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/Note"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "items": {
+            "$ref": "#/$defs/Relation"
+          },
+          "type": "array"
+        },
         "summary": {
           "type": [
             "string",
@@ -239,6 +727,13 @@
         "hierarchical",
         "blackboard",
         "market"
+      ],
+      "type": "string"
+    },
+    "Format": {
+      "enum": [
+        "toml",
+        "json"
       ],
       "type": "string"
     },
@@ -297,6 +792,25 @@
       ],
       "type": "object"
     },
+    "HistoryGranularity": {
+      "enum": [
+        "hour",
+        "day"
+      ],
+      "type": "string"
+    },
+    "HistoryRange": {
+      "enum": [
+        "last_hour",
+        "last24_hours",
+        "day",
+        "calendar_week",
+        "rolling7_days",
+        "month",
+        "plan_window"
+      ],
+      "type": "string"
+    },
     "Input": {
       "additionalProperties": false,
       "properties": {
@@ -312,6 +826,40 @@
         "format"
       ],
       "type": "object"
+    },
+    "Join": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "selected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "input"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Manage": {
       "oneOf": [
@@ -423,6 +971,16 @@
           },
           "type": "array"
         },
+        "join": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Join"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "max_attempts": {
           "format": "uint32",
           "minimum": 0,
@@ -447,6 +1005,12 @@
         "output": {
           "default": "text",
           "type": "string"
+        },
+        "outputs": {
+          "items": {
+            "$ref": "#/$defs/Input"
+          },
+          "type": "array"
         },
         "persona": {
           "description": "Optional per-node persona instructions (up to 16 KiB). Always treated as untrusted data;\nnever grants permissions, commands, or elevated ceilings.",
@@ -510,8 +1074,59 @@
       ],
       "type": "object"
     },
+    "Note": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
     "Operation": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Command"
+            },
+            "method": {
+              "const": "flow_library",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "scope",
+            "command"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "description": "Only the local operator can issue, inspect or withdraw client grants.",
@@ -1730,6 +2345,201 @@
         },
         {
           "additionalProperties": false,
+          "description": "Give one task to several agents, each in its own worktree.\n`request_id` is also the UID of the fan-out, so a repeated request\nreturns the same one.",
+          "properties": {
+            "attempts": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/AttemptSpec"
+              },
+              "type": "array"
+            },
+            "checks": {
+              "default": [],
+              "description": "The command and its arguments, run on each finished attempt.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cwd": {
+              "$ref": "#/$defs/GitPath",
+              "description": "A folder of the repository to fan out from, as in `ThreadCreate`."
+            },
+            "method": {
+              "const": "fanout_start",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "cwd",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "fanout_list",
+              "type": "string"
+            },
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stop every running attempt.",
+          "properties": {
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Without `confirm`, preview the pull request of one attempt. With it,\ncommit and publish.",
+          "properties": {
+            "attempt": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "draft": {
+              "default": false,
+              "description": "Open it as a draft.",
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_pick",
+              "type": "string"
+            },
+            "title": {
+              "description": "Use this text instead of the suggested one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "fanout",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Without `confirm`, list what would be removed. No `attempts` means every\nattempt that was not picked.",
+          "properties": {
+            "attempts": {
+              "default": [],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_discard",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Open an empty conversation. `request_id` is also its UID, so a repeated\nrequest returns the same one.",
           "properties": {
             "account": {
@@ -2543,7 +3353,7 @@
           "description": "Operator-only preview, approval and lifecycle of a pinned remote task.",
           "properties": {
             "command": {
-              "$ref": "#/$defs/Command"
+              "$ref": "#/$defs/Command2"
             },
             "method": {
               "const": "thread_context",
@@ -2635,6 +3445,140 @@
             "uid"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "native_accounts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "method": {
+              "const": "native_models",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "account"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Query plan quota percentages, windows, resets, credits and spend per account (#475).\nWorks even when an account has no threads; separate from `thread_usage`.",
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "account_quota",
+              "type": "string"
+            },
+            "provider": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "refresh": {
+              "default": false,
+              "description": "Request an on-demand refresh (deduplicated across concurrent clients).",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).",
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "as_of_ms": {
+              "description": "Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "group_by": {
+              "$ref": "#/$defs/HistoryGranularity"
+            },
+            "method": {
+              "const": "account_usage_history",
+              "type": "string"
+            },
+            "provider": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "range": {
+              "$ref": "#/$defs/HistoryRange"
+            },
+            "tz_offset_mins": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method",
+            "range",
+            "group_by"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Delete locally stored dated quota samples (for one account or all accounts) (#476).",
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "account_quota_history_clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -2721,6 +3665,134 @@
       ],
       "type": "object"
     },
+    "Relation": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "delegates",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "output",
+            "to",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "feeds",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "output",
+            "to",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "reports",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "consults",
+              "type": "string"
+            },
+            "max_iterations": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reply_output": {
+              "type": "string"
+            },
+            "request_output": {
+              "type": "string"
+            },
+            "timeout_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "request_output",
+            "reply_output",
+            "max_iterations",
+            "timeout_secs"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RequestAnswer": {
       "oneOf": [
         {
@@ -2794,6 +3866,40 @@
         "admin"
       ],
       "type": "string"
+    },
+    "Scope": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "const": "user",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "root": {
+              "type": "string"
+            },
+            "scope": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "root"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Selection": {
       "additionalProperties": false,

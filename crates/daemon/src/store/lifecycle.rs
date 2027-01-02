@@ -260,6 +260,14 @@ pub(super) fn apply(
     let purge = run.records.is_empty();
     if purge {
         tx.execute(
+            "DELETE FROM flow_output_refs WHERE run=?",
+            [run.run_uid.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM flow_pins WHERE owner=?",
+            [run.run_uid.to_string()],
+        )?;
+        tx.execute(
             "DELETE FROM pattern_questions WHERE run_uid=?1",
             [run.run_uid.to_string()],
         )?;

@@ -24,7 +24,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod fanout;
 mod files;
+mod library;
+mod native;
 mod pulls;
 mod threads;
 use crate::git::Asked;
@@ -148,6 +151,7 @@ struct Session<'a> {
     machine: MachineId,
     reader: Option<(Scope, watch::Reader)>,
     git: Option<Kept>,
+    library_upload: Option<library::Pending>,
     /// A paired client: no local process to verify, its grant was checked instead.
     client: bool,
 }
@@ -645,10 +649,72 @@ impl Session<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn start_pattern(
+        &self,
+        request_id: Uuid,
+        workspace: String,
+        cwd: String,
+        flow: poimen_domain::flow::Flow,
+        input_revision: String,
+        goal: String,
+        source_revision: Option<Uuid>,
+        deadline: u64,
+    ) -> Outcome<Reply> {
+        let shared = self.shared;
+        if self.pane.is_some() {
+            return Err("forbidden");
+        }
+        flow.require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|_| "unsupported_flow_version")?;
+        if flow.is_event_driven() {
+            return Err("invalid_graph");
+        }
+        self.authorize(&workspace)?;
+        let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
+        let mut compiled = crate::controllers::patterns::CompiledPattern::compile(
+            flow,
+            &catalog.config,
+            &input_revision,
+            &goal,
+        )
+        .map_err(|_| "invalid_graph")?;
+        compiled.enable(request_id, profile);
+        if let Some(revision) = source_revision {
+            compiled.pin_source(revision);
+        }
+        self.authorize(&workspace)?;
+        let receipt = lock(&shared.store)
+            .commit_checked(
+                &self.principal,
+                request_id,
+                &self.machine,
+                ResourceCommand::RegisterPattern {
+                    workspace,
+                    compiled: Box::new(compiled),
+                },
+                None,
+                || check(deadline).is_ok(),
+            )
+            .map_err(|e| e.code())?;
+        shared.control.signal();
+        let _ = shared.patterns.try_send(());
+        Ok(Reply::Committed {
+            uid: receipt.uid,
+            resource_version: receipt.resource_version,
+            generation: receipt.generation,
+        })
+    }
+
     fn dispatch(&mut self, conn: &UnixStream, deadline: u64, op: Operation) -> Outcome<Reply> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::FlowLibrary {
+                workspace,
+                scope,
+                command,
+            } => self.library(&workspace, scope, command, deadline),
             Operation::ClientManage { workspace, command } => {
                 self.operator(&workspace)?;
                 super::clients::manage(shared, workspace, command)
@@ -660,45 +726,16 @@ impl Session<'_> {
                 flow,
                 input_revision,
                 goal,
-            } => {
-                if self.pane.is_some() {
-                    return Err("forbidden");
-                }
-                if flow.is_event_driven() {
-                    return Err("invalid_graph");
-                }
-                self.authorize(&workspace)?;
-                let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
-                let mut compiled = crate::controllers::patterns::CompiledPattern::compile(
-                    flow,
-                    &catalog.config,
-                    &input_revision,
-                    &goal,
-                )
-                .map_err(|_| "invalid_graph")?;
-                compiled.enable(request_id, profile);
-                self.authorize(&workspace)?;
-                let receipt = lock(&shared.store)
-                    .commit_checked(
-                        &self.principal,
-                        request_id,
-                        &self.machine,
-                        ResourceCommand::RegisterPattern {
-                            workspace,
-                            compiled: Box::new(compiled),
-                        },
-                        None,
-                        || check(deadline).is_ok(),
-                    )
-                    .map_err(|e| e.code())?;
-                shared.control.signal();
-                let _ = shared.patterns.try_send(());
-                Ok(Reply::Committed {
-                    uid: receipt.uid,
-                    resource_version: receipt.resource_version,
-                    generation: receipt.generation,
-                })
-            }
+            } => self.start_pattern(
+                request_id,
+                workspace,
+                cwd,
+                flow,
+                input_revision,
+                goal,
+                None,
+                deadline,
+            ),
             Operation::PatternResume {
                 workspace,
                 request_id,
@@ -890,6 +927,110 @@ impl Session<'_> {
                 drop(store);
                 shared.control.signal();
                 Ok(Reply::Resource { resource })
+            }
+            Operation::NativeAccounts { account } => self.native_accounts(account.as_deref()),
+            Operation::NativeModels { account } => self.native_models(&account, deadline),
+            Operation::AccountQuota {
+                provider,
+                account,
+                refresh,
+            } => {
+                self.thread_operator()?;
+                let accounts = shared.quota.query(
+                    shared.cfg.owner_uid,
+                    provider.as_deref(),
+                    account.as_deref(),
+                    refresh,
+                )?;
+                let store = lock(&shared.store);
+                for rep in &accounts {
+                    if !rep.stale && rep.observed_at_ms.is_some() {
+                        let _ = store.record_quota_sample(rep);
+                    }
+                }
+                Ok(Reply::AccountQuota { accounts })
+            }
+            Operation::AccountUsageHistory {
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+            } => {
+                self.thread_operator()?;
+                let root = poimen_config::config_root(
+                    std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                    std::env::var_os("HOME").as_deref(),
+                )
+                .map_err(|_| "config_root_error")?;
+                let all = poimen_config::accounts::load_accounts(
+                    &poimen_config::accounts::accounts_file(&root),
+                )
+                .map_err(|_| "accounts_unreadable")?;
+                let selected: Vec<poimen_config::accounts::Account> =
+                    if let Some(sel) = account.as_deref() {
+                        let found = all
+                            .iter()
+                            .find(|a| a.active() && a.alias == sel)
+                            .or_else(|| all.iter().find(|a| a.id == sel))
+                            .ok_or("account_not_found")?;
+                        if let Some(p) = provider.as_deref()
+                            && found.provider != p
+                        {
+                            return Err("account_provider_mismatch");
+                        }
+                        vec![found.clone()]
+                    } else {
+                        all.into_iter()
+                            .filter(|a| {
+                                a.active() && provider.as_deref().is_none_or(|p| a.provider == p)
+                            })
+                            .collect()
+                    };
+                let now_ms = as_of_ms.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64)
+                });
+                let history = crate::store::quota_history::build_history_report(
+                    &lock(&shared.store),
+                    &selected,
+                    range,
+                    group_by,
+                    tz_offset_mins,
+                    now_ms,
+                )
+                .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountUsageHistory {
+                    history: Box::new(history),
+                })
+            }
+            Operation::AccountQuotaHistoryClear { account } => {
+                self.thread_operator()?;
+                let resolved_id = if let Some(sel) = account.as_deref() {
+                    let root = poimen_config::config_root(
+                        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                        std::env::var_os("HOME").as_deref(),
+                    )
+                    .map_err(|_| "config_root_error")?;
+                    let all = poimen_config::accounts::load_accounts(
+                        &poimen_config::accounts::accounts_file(&root),
+                    )
+                    .map_err(|_| "accounts_unreadable")?;
+                    let found = all
+                        .iter()
+                        .find(|a| a.active() && a.alias == sel)
+                        .or_else(|| all.iter().find(|a| a.id == sel))
+                        .ok_or("account_not_found")?;
+                    Some(found.id.clone())
+                } else {
+                    None
+                };
+                let deleted = lock(&shared.store)
+                    .clear_quota_samples(resolved_id.as_deref())
+                    .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountQuotaHistoryCleared { deleted })
             }
             Operation::ListResources {
                 selector,
@@ -1083,6 +1224,43 @@ impl Session<'_> {
             Operation::ArtifactManifest { .. } | Operation::ArtifactChunk { .. } => {
                 Err("unsupported_capability")
             }
+            Operation::FanoutDiscard {
+                fanout,
+                attempts,
+                confirm,
+            } => self.fanout_discard(deadline, fanout, &attempts, confirm.as_deref()),
+            Operation::FanoutPick {
+                fanout,
+                attempt,
+                confirm,
+                title,
+                description,
+                draft,
+                env,
+            } => self.fanout_pick(
+                conn,
+                deadline,
+                fanout,
+                attempt,
+                confirm.as_deref(),
+                title,
+                description,
+                draft,
+                env,
+            ),
+            Operation::FanoutStart {
+                workspace,
+                request_id,
+                cwd,
+                task,
+                attempts,
+                checks,
+            } => self.fanout_start(
+                deadline, &workspace, request_id, &cwd, &task, attempts, checks,
+            ),
+            Operation::FanoutGet { fanout } => self.fanout_get(fanout),
+            Operation::FanoutList { workspace } => self.fanout_list(workspace.as_deref()),
+            Operation::FanoutCancel { fanout } => self.fanout_cancel(deadline, fanout),
             Operation::PullPrepare {
                 workspace,
                 worktree,
@@ -1101,6 +1279,7 @@ impl Session<'_> {
                     title,
                     description,
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublish {
@@ -1125,6 +1304,7 @@ impl Session<'_> {
                     title: Some(title),
                     description: Some(description),
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublishStatus {
@@ -1351,6 +1531,7 @@ impl<'a> Client<'a> {
             machine: lock(&shared.registry).topology.machine().clone(),
             reader: None,
             git: None,
+            library_upload: None,
             client: true,
         })
     }
@@ -1432,6 +1613,11 @@ fn reason(code: &str) -> &str {
         "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
         "gh_forbidden" => "your GitHub account cannot see this repository",
         "gh_failed" => "GitHub did not give a usable answer, try again later",
+        "fanout_attempts" => "a fan-out takes 2 to 8 attempts",
+        "fanout_base_dirty" => "commit or stash the changes of the repository first",
+        "fanout_base_detached" => "HEAD is not on a branch, check one out first",
+        "fanout_base_unborn" => "the repository has no commit yet",
+        "not_a_repository" => "this folder is not in a Git repository",
         _ => code,
     }
 }
@@ -1461,6 +1647,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                 || !m.starts_with("thread_")
                     && !m.starts_with("attachment_")
                     && !m.starts_with("attention_")
+                    && !m.starts_with("fanout_")
                     && !matches!(
                         *m,
                         "apply"
@@ -1512,6 +1699,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         machine: lock(&shared.registry).topology.machine().clone(),
         reader: None,
         git: None,
+        library_upload: None,
         client: false,
     };
     loop {

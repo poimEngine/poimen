@@ -51,6 +51,7 @@ pub struct Config {
     /// Worktree lifecycle scripts (`[worktree]`, P70 / #343). Repository scripts require explicit
     /// operator approval by SHA-256 fingerprint before execution.
     pub worktree: crate::worktree::WorktreeConfig,
+    pub flow: crate::FlowLimits,
 }
 
 /// Link to other machines (ADR-0017). Off by default; user scope only.
@@ -427,6 +428,8 @@ pub(crate) mod raw {
         /// Not in `Patch`, so `init.lua` cannot define worktree scripts.
         #[serde(default)]
         pub worktree: crate::worktree::RawWorktreeConfig,
+        #[serde(default)]
+        pub flow: crate::flow::FlowPatch,
     }
 
     impl From<Root> for Patch {
@@ -702,6 +705,7 @@ impl Default for Config {
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
             worktree: crate::worktree::WorktreeConfig::default(),
+            flow: crate::FlowLimits::default(),
         }
     }
 }
@@ -960,6 +964,7 @@ pub(crate) struct Partial {
     pub plugins: BTreeMap<String, bool>,
     pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
     pub worktree: crate::worktree::PartialWorktreeConfig,
+    pub flow: crate::flow::FlowPatch,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1047,9 +1052,13 @@ impl Partial {
         let worktree =
             crate::worktree::PartialWorktreeConfig::from_raw(std::mem::take(&mut root.worktree))
                 .map_err(|(k, m)| err(Some(&k), m))?;
+        let flow = std::mem::take(&mut root.flow);
+        flow.validate(None)
+            .map_err(|(key, msg)| err(Some(key), msg))?;
         let mut partial = Self::from_raw_patch(root.into(), file)?;
         partial.plugins = plugins;
         partial.autonomy = autonomy;
+        partial.flow = flow;
         partial.worktree = worktree;
         Ok(partial)
     }
@@ -1578,6 +1587,7 @@ impl Partial {
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
             worktree: crate::worktree::PartialWorktreeConfig::default(),
+            flow: crate::flow::FlowPatch::default(),
         })
     }
 
@@ -2059,6 +2069,7 @@ impl Partial {
             plugins: base.plugins,
             autonomy: base.autonomy,
             worktree,
+            flow: self.flow.apply(base.flow),
         }
     }
 }

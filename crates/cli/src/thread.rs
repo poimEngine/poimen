@@ -119,7 +119,7 @@ fn stdin() -> Result<String, CliError> {
 /// JSON leaves DEL, C1 and the marks that reorder text as they are, and a
 /// terminal obeys them. They only occur inside strings, where an escape means
 /// the same.
-fn safe(json: &str) -> String {
+pub(crate) fn safe(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         match c {

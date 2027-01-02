@@ -5,7 +5,7 @@ use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
         self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, artifacts,
-        files, git, pulls, threads,
+        fanout, files, git, history, pulls, quota, threads,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -51,6 +51,46 @@ fn examples() -> Vec<(Operation, Reply)> {
         uid: run.uid,
         generation: 1,
         resource_version: version,
+    };
+    let spec = |vendor: &str| fanout::AttemptSpec {
+        vendor: vendor.into(),
+        account: None,
+        role: None,
+        mode: None,
+    };
+    let fanout = fanout::FanoutInfo {
+        fanout: uid(40),
+        workspace: "w1".into(),
+        base_rev: "a".repeat(40),
+        base_branch: "main".into(),
+        task: "add retry to fetch".into(),
+        checks: vec!["cargo".into(), "test".into()],
+        state: fanout::FanoutState::Running,
+        winner: None,
+        pull_request: None,
+        created_ms: 1_800_000_000_000,
+        attempts: vec![fanout::AttemptInfo {
+            index: 1,
+            spec: spec("claude"),
+            thread: Some(uid(41)),
+            worktree: Some("/repo-worktrees/fanout-1".into()),
+            branch: Some("fanout-1".into()),
+            state: fanout::AttemptState::Running,
+            reason: String::new(),
+            checks: fanout::ChecksState::None,
+            checks_exit: None,
+            checks_ms: None,
+            started_ms: Some(1_800_000_000_000),
+            finished_ms: None,
+            files: Some(0),
+            added: Some(0),
+            removed: Some(0),
+            tokens: None,
+            cost_micros: None,
+        }],
+    };
+    let one = || Reply::Fanout {
+        fanout: Box::new(fanout.clone()),
     };
     vec![
         (
@@ -974,6 +1014,277 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::AccountQuota {
+                provider: Some("claude".into()),
+                account: None,
+                refresh: false,
+            },
+            Reply::AccountQuota {
+                accounts: vec![
+                    quota::AccountQuotaReport {
+                        account_id: "acct-work".into(),
+                        alias: "work".into(),
+                        provider: "claude".into(),
+                        identity_fingerprint: Some("fp-work".into()),
+                        status: quota::QuotaStatus::Ok,
+                        observed_at_ms: Some(1_800_000_000_000),
+                        age_secs: Some(12),
+                        stale: false,
+                        stale_reason: None,
+                        retry_after_secs: None,
+                        limits: vec![
+                            quota::QuotaLimit {
+                                id: "5h".into(),
+                                source: "provider_cli".into(),
+                                observed_at_ms: 1_800_000_000_000,
+                                age_secs: 12,
+                                model_group: Some("all".into()),
+                                models: vec!["sonnet".into(), "opus".into()],
+                                window: quota::QuotaWindow {
+                                    kind: quota::WindowKind::Rolling,
+                                    duration_secs: Some(18_000),
+                                    label: Some("5h".into()),
+                                    starts_at_ms: Some(1_799_982_000_000),
+                                    ends_at_ms: Some(1_800_000_000_000),
+                                    resets_at_ms: Some(1_800_006_000_000),
+                                },
+                                unit: quota::QuotaUnit::Percent,
+                                measurement: quota::QuotaMeasurement::from_ratio(32.0, 100.0),
+                                exhausted: false,
+                            },
+                            quota::QuotaLimit {
+                                id: "7d".into(),
+                                source: "provider_cli".into(),
+                                observed_at_ms: 1_800_000_000_000,
+                                age_secs: 12,
+                                model_group: None,
+                                models: vec![],
+                                window: quota::QuotaWindow {
+                                    kind: quota::WindowKind::Fixed,
+                                    duration_secs: Some(604_800),
+                                    label: Some("weekly".into()),
+                                    starts_at_ms: None,
+                                    ends_at_ms: None,
+                                    resets_at_ms: Some(1_800_259_200_000),
+                                },
+                                unit: quota::QuotaUnit::Percent,
+                                measurement: quota::QuotaMeasurement::from_percent(0.0),
+                                exhausted: false,
+                            },
+                        ],
+                        credits: vec![quota::CreditBalance {
+                            id: "prepaid".into(),
+                            source: "provider_cli".into(),
+                            observed_at_ms: 1_800_000_000_000,
+                            unit: "credits".into(),
+                            remaining: Some(450.0),
+                            total: Some(500.0),
+                            resets_at_ms: None,
+                        }],
+                        spend: vec![quota::SpendPeriod {
+                            id: "monthly_usd".into(),
+                            source: "provider_cli".into(),
+                            observed_at_ms: 1_800_000_000_000,
+                            currency: "USD".into(),
+                            period: "monthly".into(),
+                            spent: Some(12.5),
+                            limit: Some(100.0),
+                            starts_at_ms: Some(1_798_761_600_000),
+                            ends_at_ms: Some(1_801_440_000_000),
+                        }],
+                    },
+                    quota::AccountQuotaReport {
+                        account_id: "acct-empty".into(),
+                        alias: "empty".into(),
+                        provider: "claude".into(),
+                        identity_fingerprint: None,
+                        status: quota::QuotaStatus::NoData,
+                        observed_at_ms: None,
+                        age_secs: None,
+                        stale: false,
+                        stale_reason: None,
+                        retry_after_secs: None,
+                        limits: vec![],
+                        credits: vec![],
+                        spend: vec![],
+                    },
+                ],
+            },
+        ),
+        (
+            Operation::AccountUsageHistory {
+                provider: Some("claude".into()),
+                account: Some("work".into()),
+                range: history::HistoryRange::Day,
+                group_by: history::HistoryGranularity::Hour,
+                tz_offset_mins: 60,
+                as_of_ms: Some(1_800_000_000_000),
+            },
+            Reply::AccountUsageHistory {
+                history: Box::new(history::AccountUsageHistoryReport {
+                    range: history::HistoryRange::Day,
+                    range_kind: "calendar_day".into(),
+                    group_by: history::HistoryGranularity::Hour,
+                    start_ms: 1_799_967_600_000,
+                    end_ms: 1_800_054_000_000,
+                    tz_offset_mins: 60,
+                    timezone_label: "UTC+01:00".into(),
+                    accounts: vec![history::AccountHistory {
+                        account_id: "acct-work".into(),
+                        alias: "work".into(),
+                        provider: "claude".into(),
+                        coverage: history::HistoryCoverage {
+                            total_buckets: 2,
+                            buckets_with_quota_samples: 2,
+                            buckets_with_local_activity: 1,
+                            missing_buckets: 0,
+                            complete: true,
+                            resets_detected_ms: vec![],
+                            plan_changes_detected_ms: vec![],
+                            notes: vec![],
+                        },
+                        buckets: vec![history::HistoryBucket {
+                            start_ms: 1_799_996_400_000,
+                            end_ms: 1_800_000_000_000,
+                            label: "2027-01-15 09:00".into(),
+                            has_quota_sample: true,
+                            has_local_activity: true,
+                            missing_data: false,
+                            quota_closing: vec![history::QuotaClosingSample {
+                                limit_id: "5h".into(),
+                                source: "provider_cli".into(),
+                                observed_at_ms: 1_799_999_900_000,
+                                model_group: None,
+                                models: vec!["sonnet".into()],
+                                window_kind: quota::WindowKind::Rolling,
+                                window_duration_secs: Some(18_000),
+                                window_label: Some("5h".into()),
+                                used_pct: Some(60.0),
+                                remaining_pct: Some(40.0),
+                                resets_at_ms: Some(1_800_014_400_000),
+                                exhausted: false,
+                                interval_consumed_pct: None,
+                                interval_pct_basis: None,
+                                reset_in_bucket: false,
+                                plan_changed_in_bucket: false,
+                            }],
+                            local_activity: vec![history::LocalActivityGroup {
+                                origin: "observed_by_poimen".into(),
+                                model: Some("sonnet".into()),
+                                turns: 3,
+                                input_tokens: Some(1200),
+                                output_tokens: Some(400),
+                                cached_read_tokens: None,
+                                cached_write_tokens: None,
+                                thought_tokens: None,
+                                total_tokens: Some(1600),
+                                currency: Some("USD".into()),
+                                cost: Some("0.3".into()),
+                                session_cost_basis: "provider_session".into(),
+                            }],
+                        }],
+                        local_totals: vec![],
+                    }],
+                }),
+            },
+        ),
+        (
+            Operation::AccountQuotaHistoryClear {
+                account: Some("work".into()),
+            },
+            Reply::AccountQuotaHistoryCleared { deleted: 4 },
+        ),
+        (
+            Operation::FlowLibrary {
+                workspace: "w1".into(), scope: v2::library::Scope::User,
+                command: v2::library::Command::List {query:"".into(),cursor:None,limit:8,deleted:false},
+            },
+            Reply::FlowLibrary {result: v2::library::Answer::Page {entries:vec![],next:None,snapshot:0}},
+        ),
+        (
+            Operation::NativeAccounts { account: Some("work".into()) },
+            Reply::NativeAccounts { accounts: vec![v2::native::NativeAccount {
+                id: uid(22).to_string(), alias: "work".into(), provider: "codex".into(),
+                billing: v2::native::Billing::Subscription, backend: Some("codex-acp".into()),
+                installed: true, features: vec![v2::native::ChatFeature::DeviceLogin],
+            }] },
+        ),
+        (
+            Operation::NativeModels { account: "work".into() },
+            Reply::NativeModels { account: "work".into(), models: vec!["example".into()] },
+        ),
+        (
+            Operation::FanoutStart {
+                workspace: "w1".into(),
+                request_id: uid(40),
+                cwd: git::GitPath::new(b"/work/repo"),
+                task: "add retry to fetch".into(),
+                attempts: vec![spec("claude"), spec("codex")],
+                checks: vec!["cargo".into(), "test".into()],
+            },
+            one(),
+        ),
+        (Operation::FanoutGet { fanout: uid(40) }, one()),
+        (
+            Operation::FanoutList {
+                workspace: Some("w1".into()),
+            },
+            Reply::Fanouts {
+                fanouts: vec![fanout.clone()],
+            },
+        ),
+        (Operation::FanoutCancel { fanout: uid(40) }, one()),
+        (
+            Operation::FanoutPick {
+                fanout: uid(40),
+                attempt: 1,
+                confirm: None,
+                title: None,
+                description: None,
+                draft: false,
+                env: Default::default(),
+            },
+            Reply::FanoutPickPreview {
+                draft: Box::new(pulls::PullDraft {
+                    worktree: uid(42),
+                    version: "a".repeat(64),
+                    remote: "origin".into(),
+                    host: "github.com".into(),
+                    repository: "o/r".into(),
+                    branch: "fanout-1".into(),
+                    base: "main".into(),
+                    head: "b".repeat(40),
+                    commits: vec![],
+                    commits_total: 0,
+                    title: "add retry to fetch".into(),
+                    description: "add retry to fetch".into(),
+                    proposed_by: None,
+                    existing: None,
+                    uncommitted: true,
+                    links: vec![],
+                }),
+                confirm: "c".repeat(64),
+            },
+        ),
+        (
+            Operation::FanoutDiscard {
+                fanout: uid(40),
+                attempts: vec![],
+                confirm: None,
+            },
+            Reply::FanoutDiscardPreview {
+                items: vec![fanout::DiscardItem {
+                    index: 2,
+                    worktree: "/repo-worktrees/fanout-2".into(),
+                    branch: "fanout-2".into(),
+                    dirty: true,
+                    unmerged: true,
+                    missing: false,
+                }],
+                confirm: "d".repeat(64),
+            },
+        ),
     ]
 }
 
@@ -1255,4 +1566,124 @@ fn public_schemas_and_examples_follow_rust_types() {
     assert_eq!(cases.len(), v2::CAPABILITIES.len());
     assert!(v2::CAPABILITIES.iter().all(|m| cases.contains_key(*m)));
     check("examples.json", Value::Object(cases));
+}
+
+#[test]
+fn account_quota_compatibility_scenarios_roundtrip() {
+    let scenarios = vec![
+        quota::AccountQuotaReport {
+            account_id: "no-data".into(),
+            alias: "fresh".into(),
+            provider: "claude".into(),
+            identity_fingerprint: None,
+            status: quota::QuotaStatus::NoData,
+            observed_at_ms: None,
+            age_secs: None,
+            stale: false,
+            stale_reason: None,
+            retry_after_secs: None,
+            limits: vec![],
+            credits: vec![],
+            spend: vec![],
+        },
+        quota::AccountQuotaReport {
+            account_id: "exhausted".into(),
+            alias: "busy".into(),
+            provider: "claude".into(),
+            identity_fingerprint: Some("fp-busy".into()),
+            status: quota::QuotaStatus::Exhausted,
+            observed_at_ms: Some(1_800_000_000_000),
+            age_secs: Some(3),
+            stale: false,
+            stale_reason: None,
+            retry_after_secs: Some(300),
+            limits: vec![
+                quota::QuotaLimit {
+                    id: "5h".into(),
+                    source: "provider_cli".into(),
+                    observed_at_ms: 1_800_000_000_000,
+                    age_secs: 3,
+                    model_group: None,
+                    models: vec!["sonnet".into()],
+                    window: quota::QuotaWindow {
+                        kind: quota::WindowKind::Rolling,
+                        duration_secs: Some(18_000),
+                        label: Some("5h".into()),
+                        starts_at_ms: None,
+                        ends_at_ms: None,
+                        resets_at_ms: Some(1_800_003_600_000),
+                    },
+                    unit: quota::QuotaUnit::Percent,
+                    measurement: quota::QuotaMeasurement::from_percent(100.0),
+                    exhausted: true,
+                },
+                quota::QuotaLimit {
+                    id: "unknown_window".into(),
+                    source: "provider_cli".into(),
+                    observed_at_ms: 1_800_000_000_000,
+                    age_secs: 3,
+                    model_group: None,
+                    models: vec![],
+                    window: quota::QuotaWindow {
+                        kind: quota::WindowKind::Unknown,
+                        duration_secs: None,
+                        label: None,
+                        starts_at_ms: None,
+                        ends_at_ms: None,
+                        resets_at_ms: Some(1_800_086_400_000),
+                    },
+                    unit: quota::QuotaUnit::Unknown,
+                    measurement: quota::QuotaMeasurement::unknown(),
+                    exhausted: false,
+                },
+            ],
+            credits: vec![],
+            spend: vec![],
+        },
+        quota::AccountQuotaReport {
+            account_id: "partial-stale".into(),
+            alias: "team".into(),
+            provider: "codex".into(),
+            identity_fingerprint: Some("fp-team".into()),
+            status: quota::QuotaStatus::Partial,
+            observed_at_ms: Some(1_799_999_900_000),
+            age_secs: Some(100),
+            stale: true,
+            stale_reason: Some("rate limited".into()),
+            retry_after_secs: Some(60),
+            limits: vec![quota::QuotaLimit {
+                id: "bad".into(),
+                source: "provider_cli".into(),
+                observed_at_ms: 1_799_999_900_000,
+                age_secs: 100,
+                model_group: None,
+                models: vec![],
+                window: quota::QuotaWindow {
+                    kind: quota::WindowKind::Fixed,
+                    duration_secs: Some(3600),
+                    label: Some("1h".into()),
+                    starts_at_ms: None,
+                    ends_at_ms: None,
+                    resets_at_ms: None,
+                },
+                unit: quota::QuotaUnit::Requests,
+                measurement: quota::QuotaMeasurement::from_ratio(10.0, 0.0),
+                exhausted: false,
+            }],
+            credits: vec![],
+            spend: vec![],
+        },
+    ];
+    let reply = Response {
+        id: 99,
+        result: Reply::AccountQuota {
+            accounts: scenarios.clone(),
+        },
+    };
+    let encoded = serde_json::to_string(&reply).unwrap();
+    let decoded: Response = serde_json::from_str(&encoded).unwrap();
+    let Reply::AccountQuota { accounts } = decoded.result else {
+        panic!("expected AccountQuota reply");
+    };
+    assert_eq!(accounts, scenarios);
 }

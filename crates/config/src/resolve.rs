@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 30] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -41,6 +41,15 @@ const KEYS: [&str; 21] = [
     "plugins",
     "autonomy",
     "worktree",
+    "flow.demand_driven",
+    "flow.max_ready",
+    "flow.max_concurrent",
+    "flow.topic_ttl_secs",
+    "flow.max_attempts",
+    "flow.max_turns",
+    "flow.stream_buffer_bytes",
+    "flow.artifact_quota_bytes",
+    "flow.retention_days",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -66,6 +75,15 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         !p.plugins.is_empty(),
         !p.autonomy.is_empty(),
         p.worktree.is_set(),
+        p.flow.demand_driven.is_some(),
+        p.flow.max_ready.is_some(),
+        p.flow.max_concurrent.is_some(),
+        p.flow.topic_ttl_secs.is_some(),
+        p.flow.max_attempts.is_some(),
+        p.flow.max_turns.is_some(),
+        p.flow.stream_buffer_bytes.is_some(),
+        p.flow.artifact_quota_bytes.is_some(),
+        p.flow.retention_days.is_some(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -224,6 +242,9 @@ pub fn resolve_with_lua(
                 "project files cannot override keymaps; keybindings are user scope only".into(),
             ));
         }
+        p.flow
+            .validate(Some(&config.flow))
+            .map_err(|(key, message)| err(key, message))?;
         let limits = [
             (
                 "session.max_concurrent",
