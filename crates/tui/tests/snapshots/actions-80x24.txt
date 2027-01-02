@@ -1,6 +1,6 @@
  poimen apolo / w1:t1 s1  NAV  [RW] !1 16.0 MiB      [SSH] [Hosts] [Network] [?]
  [w1]  1:t1:lead* x  2:t2:worker-1! x                  [Rename tab] [+Tab] [+WS]
-+ Actions --------------------------------------------------------------- 1/36 +
++ Actions --------------------------------------------------------------- 1/37 +
 | / Search actions...   Try chat, backlog or help                              |
 |                                                                              |
 | > Workspace   New workspace                                          :ws new |

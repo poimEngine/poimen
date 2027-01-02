@@ -298,6 +298,7 @@ fn examples() -> Vec<(Operation, Reply)> {
             Operation::GitStatus {
                 workspace: "w1".into(),
                 worktree: uid(15),
+                base_rev: None,
                 page: None,
             },
             Reply::GitStatus {
@@ -325,6 +326,7 @@ fn examples() -> Vec<(Operation, Reply)> {
                 path: git::GitPath::new(b"src/lib.rs"),
                 renamed_from: None,
                 section: git::GitSection::Unstaged,
+                base_rev: None,
                 max_bytes: 65_536,
                 page: None,
             },

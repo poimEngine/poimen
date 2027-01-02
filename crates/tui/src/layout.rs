@@ -6,7 +6,7 @@ pub mod close;
 pub mod dialog;
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
-use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
+use crate::git_changes::{ChangesView, WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
 use crate::workspace_tree::{
     Directory, TreeRow, build_agents_panel, build_tab_bar, workspace_tree,
@@ -209,6 +209,8 @@ pub struct ViewState {
     pub change_groups: Vec<WorktreeChangesGroup>,
     /// Unified diff lines for the currently selected file in `OverlayMode::Changes`.
     pub selected_diff_lines: Vec<String>,
+    /// Interactive focus, scroll, loading and base comparison state for `OverlayMode::Changes`.
+    pub changes: ChangesView,
     /// Local + configured private WireGuard machines for `OverlayMode::Machines` (`12`).
     pub machine_rows: Vec<MachineOverlayRow>,
     /// The other machines of the poimen network, shown under the WireGuard ones (`12`, #158).
@@ -562,6 +564,7 @@ pub enum HitAction {
     SpawnRoleIndex(usize),
     ToggleSkillIndex(usize),
     SelectChangeIndex(usize),
+    FocusChangesDiff,
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
     AttachMachineIndex(usize),
@@ -600,6 +603,7 @@ pub struct LayoutMetrics {
     pub pane_area: Rect,
     pub sidebar_rect: Option<Rect>,
     pub agents_rect: Option<Rect>,
+    pub diff_rect: Option<Rect>,
     pub agent_start: usize,
     pub regions: Vec<HitRegion>,
 }
@@ -721,7 +725,8 @@ pub(crate) fn render_within(
         metrics.regions.clear();
         metrics.sidebar_rect = None;
         metrics.agents_rect = None;
-        render_modal_overlay(frame, area, state, &palette, &mut metrics.regions);
+        metrics.diff_rect = None;
+        render_modal_overlay(frame, area, state, &palette, &mut metrics);
     }
     metrics
 }
@@ -2324,8 +2329,9 @@ fn render_modal_overlay(
     area: Rect,
     state: &ViewState,
     palette: &Palette,
-    regions: &mut Vec<HitRegion>,
+    metrics: &mut LayoutMetrics,
 ) {
+    let regions = &mut metrics.regions;
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
     let modal_w = area.width.saturating_sub(4).clamp(40, 112).min(area.width);
@@ -2351,7 +2357,13 @@ fn render_modal_overlay(
         ),
         OverlayMode::Changes => {
             let count = flatten_change_items(&state.change_groups).len();
-            format!(" Git Changes ({count}) — s stage | u unstage | r refresh | :commit <msg> ")
+            let sep = if ascii { "-" } else { "—" };
+            if let Some(rev) = state.changes.base_rev.as_deref() {
+                let short = rev.get(..7).unwrap_or(rev);
+                format!(" Git Changes vs {short} ({count}) {sep} Tab diff | ]/[ hunk | Esc ")
+            } else {
+                format!(" Git Changes ({count}) {sep} Tab diff | ]/[ | s/u | r | :commit ")
+            }
         }
         OverlayMode::Tasks => {
             let total_mem: u64 = state.sessions.iter().filter_map(|s| s.memory_bytes).sum();
@@ -2643,7 +2655,7 @@ fn render_modal_overlay(
             }
         }
         OverlayMode::Changes => {
-            render_changes_modal_body(frame, body_area, state, palette, ascii, regions);
+            render_changes_modal_body(frame, body_area, state, palette, ascii, metrics);
             return;
         }
         OverlayMode::Tasks => {
@@ -2696,8 +2708,9 @@ fn render_changes_modal_body(
     state: &ViewState,
     palette: &Palette,
     ascii: bool,
-    regions: &mut Vec<HitRegion>,
+    metrics: &mut LayoutMetrics,
 ) {
+    let regions = &mut metrics.regions;
     let split_horiz = area.width >= 96;
     let chunks = if split_horiz {
         Layout::default()
@@ -2713,6 +2726,11 @@ fn render_changes_modal_body(
 
     let list_area = chunks[0];
     let diff_area = chunks[1];
+    metrics.diff_rect = Some(diff_area);
+    regions.push(HitRegion {
+        rect: diff_area,
+        action: HitAction::FocusChangesDiff,
+    });
 
     let mut list_lines: Vec<Line<'_>> = Vec::new();
     let mut flat_idx: usize = 0;
@@ -2732,7 +2750,9 @@ fn render_changes_modal_body(
     let mut skip = window_start(total_rows, selected_row, list_area.height);
     let mut row_y: u16 = 0;
     if state.change_groups.is_empty() {
-        list_lines.push(Line::from(if state.selected_diff_lines.is_empty() {
+        list_lines.push(Line::from(if state.changes.loading {
+            " (loading Git changes...)"
+        } else if state.selected_diff_lines.is_empty() {
             " (not inside a git repository)"
         } else {
             " (cannot read Git changes)"
@@ -2744,13 +2764,18 @@ fn render_changes_modal_body(
             }
             let partial = if grp.truncated { "[partial] " } else { "" };
             let detached = if grp.detached_head { " [detached]" } else { "" };
+            let base = grp
+                .base_rev
+                .as_deref()
+                .map(|r| format!(" vs {}", r.get(..7).unwrap_or(r)))
+                .unwrap_or_default();
             let wt_dir = grp
                 .worktree_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(".");
             let hdr = format!(
-                "{partial}{} / {} ({}{detached}) [{}]",
+                "{partial}{} / {} ({}{detached}{base}) [{}]",
                 grp.repo_name,
                 wt_dir,
                 grp.branch,
@@ -2775,7 +2800,12 @@ fn render_changes_modal_body(
                     skip -= 1;
                     continue;
                 }
-                list_lines.push(Line::from("   (clean worktree)"));
+                let empty_msg = if grp.base_rev.is_some() {
+                    "   (no changes from base)"
+                } else {
+                    "   (clean worktree)"
+                };
+                list_lines.push(Line::from(empty_msg));
                 row_y += 1;
                 continue;
             }
@@ -2791,10 +2821,17 @@ fn render_changes_modal_body(
                 let selected = flat_idx == state.overlay_selected;
                 let marker = if selected { ">" } else { " " };
                 let bin_tag = if item.binary { " [bin]" } else { "" };
+                let tag = if item.base_rev.is_some()
+                    && item.section != crate::git_changes::ChangeSection::Untracked
+                {
+                    "changed"
+                } else {
+                    item.section.short_tag()
+                };
                 let row_text = format!(
                     " {marker}[{}] {:<9} {}{bin_tag}",
                     item.status_letter,
-                    item.section.short_tag(),
+                    tag,
                     item.display_path()
                 );
                 let st = if selected {
@@ -2823,14 +2860,53 @@ fn render_changes_modal_body(
     }
     frame.render_widget(Paragraph::new(list_lines), list_area);
 
+    let total_diff = state.selected_diff_lines.len();
+    let diff_border_style = if ascii {
+        if state.changes.diff_focused {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
+    } else if state.changes.diff_focused {
+        Style::default()
+            .fg(palette.accent_nav)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.border_inactive)
+    };
+    let diff_inner_h = diff_area
+        .height
+        .saturating_sub(if split_horiz { 0 } else { 1 }) as usize;
+    let max_scroll = total_diff.saturating_sub(diff_inner_h.max(1));
+    let scroll = state.changes.diff_scroll.min(max_scroll);
+    let diff_title = if state.changes.diff_loading {
+        " Unified Diff (loading...) ".to_string()
+    } else if total_diff > 0 {
+        let start = scroll + 1;
+        let end = (scroll + diff_inner_h.max(1)).min(total_diff);
+        let focus = if state.changes.diff_focused {
+            " [FOCUS]"
+        } else {
+            ""
+        };
+        format!(" Unified Diff ({start}-{end}/{total_diff}){focus} ")
+    } else if state.changes.diff_focused {
+        " Unified Diff [FOCUS] ".to_string()
+    } else {
+        " Unified Diff ".to_string()
+    };
+
     let mut diff_lines: Vec<Line<'_>> = Vec::new();
-    if state.selected_diff_lines.is_empty() {
+    if state.changes.diff_loading && state.selected_diff_lines.is_empty() {
+        diff_lines.push(Line::from(" Loading diff..."));
+    } else if state.selected_diff_lines.is_empty() {
         diff_lines.push(Line::from(" Select a changed file to view unified diff."));
     } else {
         for raw in state
             .selected_diff_lines
             .iter()
-            .take(diff_area.height as usize)
+            .skip(scroll)
+            .take(diff_inner_h.max(1))
         {
             let st = if ascii {
                 Style::default()
@@ -2855,7 +2931,8 @@ fn render_changes_modal_body(
             Borders::TOP
         })
         .border_set(active_border_set(state))
-        .title(" Unified Diff ");
+        .border_style(diff_border_style)
+        .title(diff_title);
     frame.render_widget(Paragraph::new(diff_lines).block(diff_block), diff_area);
 }
 
