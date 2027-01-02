@@ -1886,15 +1886,54 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         sessions = load_sessions(&mut daemon, &runtime_dir, &[])?;
     }
 
-    let initial_ws = sessions.first().and_then(|s| s.workspace);
-    let initial_tab = sessions.first().and_then(|s| s.tab);
+    let state_path = crate::persistence::state_path_for(&runtime_dir);
+    let mut restored_state = state_path
+        .as_deref()
+        .and_then(crate::persistence::load_state);
+    if let Some(saved) = restored_state.as_mut() {
+        saved.reconcile_for_live_sessions(&sessions);
+    }
+
+    let initial_tab = restored_state
+        .as_ref()
+        .and_then(|s| s.active_tab)
+        .or_else(|| sessions.first().and_then(|s| s.tab));
+    let initial_ws = restored_state
+        .as_ref()
+        .and_then(|s| s.active_workspace)
+        .or_else(|| initial_tab.map(|t| t.workspace()))
+        .or_else(|| sessions.first().and_then(|s| s.workspace));
+    let mut tab_layouts: BTreeMap<TabId, PaneLayout> = restored_state
+        .as_ref()
+        .map(|s| s.tab_layouts.clone())
+        .unwrap_or_default();
     let initial_panes = match initial_tab {
-        Some(tab) => build_tab_layout_from_sessions(&sessions, tab),
-        None => sessions
-            .first()
-            .map(|s| PaneLayout::single(s.id))
+        Some(tab) => tab_layouts
+            .remove(&tab)
+            .unwrap_or_else(|| build_tab_layout_from_sessions(&sessions, tab)),
+        None => restored_state
+            .as_ref()
+            .and_then(|s| s.active_panes.clone())
+            .or_else(|| sessions.first().map(|s| PaneLayout::single(s.id)))
             .unwrap_or_else(PaneLayout::empty),
     };
+    let initial_sidebar_open = restored_state
+        .as_ref()
+        .map(|s| s.sidebar_open)
+        .unwrap_or(initial_cfg.tui.sidebar_open);
+    let initial_collapsed_ws = restored_state
+        .as_ref()
+        .map(|s| s.collapsed_workspaces.clone())
+        .unwrap_or_default();
+    let initial_collapsed_tabs = restored_state
+        .as_ref()
+        .map(|s| s.collapsed_tabs.clone())
+        .unwrap_or_default();
+    let initial_ro_panes = restored_state
+        .as_ref()
+        .map(|s| s.read_only_panes.clone())
+        .unwrap_or_default();
+    let restored_chats = restored_state.take().map(|s| s.chats).unwrap_or_default();
 
     let mut router = InputRouter::from_keymap(initial_cfg.keymap.clone());
     let mut state = ViewState {
@@ -1904,7 +1943,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         panes: initial_panes,
         focus: router.focus,
         prefix_armed: router.prefix_armed,
-        sidebar_open: initial_cfg.tui.sidebar_open,
+        sidebar_open: initial_sidebar_open,
         screens: BTreeMap::new(),
         status_message: startup_cfg_err,
         ascii_only,
@@ -1917,8 +1956,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         agent_offset: None,
         tree_selected: 0,
         remote_tree: Default::default(),
-        collapsed_workspaces: BTreeSet::new(),
-        collapsed_tabs: BTreeSet::new(),
+        collapsed_workspaces: initial_collapsed_ws,
+        collapsed_tabs: initial_collapsed_tabs,
         unseen_attention: BTreeSet::new(),
         leader_seq: String::new(),
         command_input: String::new(),
@@ -1927,7 +1966,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
-        read_only_panes: BTreeSet::new(),
+        read_only_panes: initial_ro_panes,
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         changes: Default::default(),
@@ -1947,9 +1986,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
+    sync_selected_to_focused(&mut state);
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
-    let mut tab_layouts: BTreeMap<TabId, PaneLayout> = BTreeMap::new();
     let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
@@ -1980,6 +2019,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut pending_rpc_check: Option<u64> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
+    if !restored_chats.is_empty() {
+        let socket = poimen_daemon::socket_path(&runtime_dir);
+        let fallback_cwd = active_workspace_cwd(&state)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        for saved_chat in restored_chats {
+            let ws_key = saved_chat.workspace.parse::<WorkspaceId>().ok();
+            let dock = chat_docks.entry(ws_key).or_insert_with(|| {
+                crate::chat::ChatDock::new(socket.clone(), state.host_label.clone())
+            });
+            dock.restore_persisted(&saved_chat, fallback_cwd.clone(), &initial_cfg);
+        }
+    }
+    let mut last_persisted_snapshot: Option<crate::persistence::TuiPersistedState> = None;
+    let mut last_persist_at = Instant::now();
     // The workspace, the account, and a thread to open at once.
     let mut want_chat: Option<(
         Option<String>,
@@ -2333,6 +2387,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
                 state.status_message = Some(notice);
                 needs_draw = true;
+            }
+            if let Some(path) = state_path.as_deref()
+                && last_persist_at.elapsed() >= Duration::from_secs(5)
+            {
+                let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+                if last_persisted_snapshot.as_ref() != Some(&snap) {
+                    let _ = crate::persistence::save_state_atomic(path, &snap);
+                    last_persisted_snapshot = Some(snap);
+                }
+                last_persist_at = now;
             }
             last_meta_refresh = now;
         }
@@ -6279,6 +6343,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::QuitDetach => {
+                        if let Some(path) = state_path.as_deref() {
+                            let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+                            let _ = crate::persistence::save_state_atomic(path, &snap);
+                        }
                         for id in holders.keys().copied().collect::<Vec<_>>() {
                             let _ = daemon.call(RequestBody::Detach { session: id });
                         }
@@ -6290,8 +6358,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
     }
 
+    if let Some(path) = state_path.as_deref() {
+        let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+        let _ = crate::persistence::save_state_atomic(path, &snap);
+    }
     drop(guard);
     Ok(())
+}
+
+fn snapshot_tui_state(
+    state: &ViewState,
+    tab_layouts: &BTreeMap<TabId, PaneLayout>,
+    chat_docks: &BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock>,
+) -> crate::persistence::TuiPersistedState {
+    let mut tabs = tab_layouts.clone();
+    if let Some(active_tab) = state.active_tab
+        && state.panes.pane_count() > 0
+    {
+        tabs.insert(active_tab, state.panes.clone());
+    }
+    let chats = chat_docks
+        .values()
+        .flat_map(crate::chat::ChatDock::export_persisted)
+        .collect();
+    crate::persistence::TuiPersistedState {
+        version: crate::persistence::SCHEMA_VERSION,
+        active_workspace: state.active_workspace,
+        active_tab: state.active_tab,
+        sidebar_open: state.sidebar_open,
+        collapsed_workspaces: state.collapsed_workspaces.clone(),
+        collapsed_tabs: state.collapsed_tabs.clone(),
+        read_only_panes: state.read_only_panes.clone(),
+        tab_layouts: tabs,
+        active_panes: (state.panes.pane_count() > 0).then(|| state.panes.clone()),
+        chats,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

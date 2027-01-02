@@ -17,6 +17,7 @@ pub mod mouse;
 pub mod network;
 pub mod ops_studio;
 pub mod patterns_studio;
+pub mod persistence;
 pub mod plugins;
 pub mod remote;
 pub mod remote_tree;
