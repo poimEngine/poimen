@@ -147,6 +147,7 @@ pub const REGISTRY: &[ShortcutEntry] = &[
     sc("palette.open_nav_ctrl_k", Scope::Nav, "Ctrl+K", None, "Universal Palette (Ctrl+K)"),
     sc("palette.open_nav_f1", Scope::Nav, "F1", None, "Universal Palette (F1)"),
     sc("summary.toggle_ctrl_i", Scope::Nav, "Ctrl+I", None, "Session Summary (Ctrl+I)"),
+    sc("config.open_nav", Scope::Nav, "Ctrl+,", None, "Configurations & Themes (Ctrl+,)"),
     sc("summary.toggle_nav", Scope::Nav, "i", None, "Session Summary (i)"),
     sc("sidebar.presentation_all", Scope::Nav, "Ctrl+1", None, "Sidebar: All Projects (Ctrl+1)"),
     sc("sidebar.presentation_single", Scope::Nav, "Ctrl+2", None, "Sidebar: Single Project (Ctrl+2)"),

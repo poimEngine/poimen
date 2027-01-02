@@ -80,6 +80,7 @@ pub enum Action {
     OpenRunsOverlay,
     OpenEventsOverlay,
     OpenAccountsOverlay,
+    OpenConfig(Option<String>),
     OpenFanout,
     OpenChat,
     OpenHelpOverlay,
@@ -517,6 +518,9 @@ impl InputRouter {
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     return Action::ToggleSummary;
+                }
+                KeyCode::Char(',') => {
+                    return Action::OpenConfig(None);
                 }
                 _ => {}
             }

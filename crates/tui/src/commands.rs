@@ -101,6 +101,8 @@ pub enum PaletteCommand {
     ToggleZoom,
     ToggleSidebar,
     ToggleSummary,
+    /// `:config` / `:themes` / `:settings` (`07`, `07.31`, `#649`).
+    OpenConfig(Option<String>),
     ReloadConfig,
     StopSession,
     Detach,
@@ -380,6 +382,10 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
         "summary" | "info" | "inspect" | "session" => Ok(PaletteCommand::ToggleSummary),
+        "config" | "settings" | "prefs" => Ok(PaletteCommand::OpenConfig(
+            parts.get(1).map(|s| (*s).to_string()),
+        )),
+        "theme" | "themes" | "temas" => Ok(PaletteCommand::OpenConfig(Some("themes".into()))),
         "reload" | "source" => Ok(PaletteCommand::ReloadConfig),
         "stop" | "bd" | "close" => Ok(PaletteCommand::StopSession),
         "q" | "qa" | "quit" | "detach" => Ok(PaletteCommand::Detach),

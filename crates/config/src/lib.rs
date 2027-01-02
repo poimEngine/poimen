@@ -15,6 +15,7 @@ mod resolve;
 pub mod roles;
 mod schema;
 pub mod skills;
+pub mod tui_prefs;
 pub use flow::FlowLimits;
 pub mod worktree;
 
@@ -44,8 +45,9 @@ pub use roles::{
     validate_roles_and_vendors,
 };
 pub use schema::{
-    Agents, BorderStyle, Config, ConfigError, KeymapConfig, Mesh, RgbColor, SCHEMA_VERSION,
-    Session, ShellProfile, Terminal, ThemeConfig, ThemePreset, TuiConfig, default_template,
+    Agents, BorderStyle, ColorDepth, Config, ConfigError, KeymapConfig, KeymapProfile,
+    LayoutPreset, Mesh, RgbColor, SCHEMA_VERSION, Session, ShellProfile, Terminal, ThemeConfig,
+    ThemePreset, TuiConfig, default_template,
 };
 pub use skills::{
     SkillDoc, SkillTier, SkillsConfig, builtin_skills, create_skill_file,
@@ -53,6 +55,7 @@ pub use skills::{
     mutate_skills_list_in_toml, parse_skill_md, project_skills_dir, reset_or_delete_skill_dir,
     save_skill_markdown, user_skills_dir, validate_slug, write_session_skills_bundle,
 };
+pub use tui_prefs::{UserPrefEdit, edit_user_prefs};
 pub use worktree::{
     DEFAULT_WORKTREE_TIMEOUT_SECS, MAX_WORKTREE_SCRIPT_ARGS, MAX_WORKTREE_TIMEOUT_SECS,
     WorktreeConfig, WorktreeScript, WorktreeScriptKind,

@@ -1,6 +1,6 @@
  poimen apolo / lead  NAV  [RW] !1               [SSH] [Hosts] [Network] [i] [?]
 + Workspaces --[v][g]++ @lead - claude -------------------------------------[x]+
-+ Actions --------------------------------------------------------------- 1/38 +
++ Actions --------------------------------------------------------------- 1/40 +
 | / Search actions...   Try chat, backlog or help                              |
 |                                                                              |
 | > Workspace   New workspace                                          :ws new |
