@@ -134,7 +134,7 @@ fn hosts() -> ViewState {
             agent_provider: None,
             names: Default::default(),
             mark: None,
-            activity: AgentActivity::Idle,
+            activity: AgentActivity::Ongoing,
         }],
         selected: 0,
         panes: PaneLayout::single(s1),
@@ -166,6 +166,7 @@ fn hosts() -> ViewState {
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -200,6 +201,10 @@ fn hosts() -> ViewState {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: builtin_patterns().values().cloned().collect(),
     }
 }

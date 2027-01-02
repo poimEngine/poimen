@@ -542,8 +542,28 @@ fn delegate(
         .get(provider)
         .filter(|v| v.available())
         .ok_or(ErrorCode::PermissionDenied)?;
+    // Inherit the parent's account so a default change never silently switches a
+    // running family to another account, and a delegated role cannot switch accounts
+    // without user authorization (#474). When the parent had no recorded account,
+    // resolve the user's workspace preference / provider default.
+    let ws_str = ws.to_string();
+    let account = poimen_config::accounts::resolve(
+        &root,
+        provider,
+        parent.policy.account.as_deref(),
+        Some(&ws_str),
+    )
+    .map_err(|code| CoordErr::with_msg(ErrorCode::PermissionDenied, code))?;
+    if let Some(acct) = &account {
+        poimen_config::accounts::account_env(acct)
+            .map_err(|code| CoordErr::with_msg(ErrorCode::PermissionDenied, code))?;
+    }
+    let account_out = account
+        .as_ref()
+        .map(|a| json!({ "id": a.id, "alias": a.alias }));
     let plan = crate::adapters::Plan::check(&cfg, &role, provider, false)
-        .map_err(|_| ErrorCode::InvalidRequest)?;
+        .map_err(|_| ErrorCode::InvalidRequest)?
+        .with_account(account);
     if !plan.injects_instructions() {
         return Err(ErrorCode::InvalidRequest.into());
     }
@@ -607,11 +627,15 @@ fn delegate(
         true, // the role comes from the daemon's own configuration
         None,
     ) {
-        ResponseBody::Created { info } => Ok(
-            json!({"name":name,"role":role.name,"session":info.id.to_string(),
+        ResponseBody::Created { info } => {
+            let mut out = json!({"name":name,"role":role.name,"session":info.id.to_string(),
             "pane":info.topology.map(|t|t.pane.to_string()),"depth":scope.depth,"can_spawn":scope.policy.can_spawn,
-            "permission_ceiling":role.permission_ceiling.as_str()}),
-        ),
+            "permission_ceiling":role.permission_ceiling.as_str()});
+            if let Some(acct) = account_out {
+                out["account"] = acct;
+            }
+            Ok(out)
+        }
         ResponseBody::Error { code, .. } => {
             if code != ErrorCode::AmbiguousRecovery {
                 let _ = std::fs::remove_dir_all(&prepared.directory);

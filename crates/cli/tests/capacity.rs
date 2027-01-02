@@ -298,3 +298,5 @@ fn two_origins_race_for_one_worker_and_resume_after_release() {
 
 #[path = "capacity/scoped.rs"]
 mod scoped;
+#[path = "capacity/three_hosts.rs"]
+mod three_hosts;

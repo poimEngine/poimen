@@ -390,7 +390,7 @@ fn interactive_tui_splits_zooms_and_keeps_both_sessions_alive_on_detach() {
     let (mut tui, rx, mut w) = spawn_tui_in_pty(&runtime);
     let mut seen = String::new();
     wait_pty_contains(&rx, &mut seen, "Workspaces");
-    wait_pty_contains(&rx, &mut seen, "[w1]");
+    wait_pty_contains(&rx, &mut seen, "w1:t1 s1");
 
     // Split vertically with Ctrl-b v -> spawns sibling session s2 and renders panes:2.
     w.write_all(&[0x02, b'v']).unwrap();

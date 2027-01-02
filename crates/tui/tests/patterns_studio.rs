@@ -318,3 +318,67 @@ fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn patterns_studio_supports_mouse_clicks_and_wheel() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("poimen-pat-mouse-{}-{nonce}", std::process::id()));
+    let cfg_root = root.join("cfg");
+    let cwd = root.join("proj");
+    make_dir(&cfg_root);
+    make_dir(&cwd);
+
+    let cfg = Config::default();
+    let mut studio = PatternsStudio::open(&cfg_root, &cwd, &cfg).unwrap();
+    let _ = render_text(&mut studio, 120, 32, true);
+
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // Click second row in gallery selects pattern 1 and focuses Gallery.
+    let _ = studio.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    assert_eq!(studio.focus, StudioFocus::Gallery);
+    assert_eq!(studio.selected_pattern, 1);
+
+    // Click inside canvas focuses Canvas; wheel down scrolls canvas.
+    let _ = studio.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 60, 8));
+    assert_eq!(studio.focus, StudioFocus::Canvas);
+    let _ = studio.handle_mouse(mouse(MouseEventKind::ScrollDown, 60, 8));
+    assert_eq!(studio.scroll_y, 2);
+
+    // Click `t:tree` on top border switches to Tree view.
+    let rendered = render_text(&mut studio, 120, 32, true);
+    let top_line = rendered.lines().next().unwrap();
+    let tree_col = top_line.find("t:tree").expect("t:tree in header") as u16;
+    let _ = studio.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        tree_col + 1,
+        0,
+    ));
+    assert_eq!(studio.view, CanvasView::Tree);
+
+    // Click `Esc:close` closes PatternsStudio.
+    let rendered = render_text(&mut studio, 120, 32, true);
+    let top_line = rendered.lines().next().unwrap();
+    let close_col = top_line.find("Esc:close").expect("Esc:close in header") as u16;
+    assert!(matches!(
+        studio.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close_col + 1,
+            0
+        )),
+        StudioEffect::Close
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -94,7 +94,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_provider: Some("codex".to_string()),
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Blocked,
+                activity: AgentActivity::Waiting,
             },
             SessionSummary {
                 id: s3,
@@ -110,7 +110,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 0,
@@ -143,6 +143,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -154,6 +155,10 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
@@ -277,18 +282,18 @@ fn renders_clickable_tab_bar_neotree_workspaces_and_herdr_agents_panel() {
             .any(|r| r.action == HitAction::JumpNextAttention)
     );
 
-    // Agents panel sorts Blocked before Working before Idle.
+    // Agents panel sorts Waiting before Working before Ongoing.
     let panel = build_agents_panel(
         &state.sessions,
         Some(SessionId::new(1)),
         &state.unseen_attention,
     );
     assert_eq!(panel[0].display_name, "worker-1");
-    assert_eq!(panel[0].activity, AgentActivity::Blocked);
+    assert_eq!(panel[0].activity, AgentActivity::Waiting);
     assert_eq!(panel[1].display_name, "lead");
     assert_eq!(panel[1].activity, AgentActivity::Working);
     assert_eq!(panel[2].display_name, "reviewer");
-    assert_eq!(panel[2].activity, AgentActivity::Idle);
+    assert_eq!(panel[2].activity, AgentActivity::Ongoing);
 
     // Collapsing workspace w1 hides its child tabs t1/t2 from the Neo-tree rows.
     state.collapsed_workspaces.insert(w1);
@@ -426,7 +431,7 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
     let sc1 = snap("$ ", 10);
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, Some(&sc1), false, false, t0),
-        AgentActivity::Idle
+        AgentActivity::Ongoing
     );
 
     // Output offset increases -> Working.
@@ -443,7 +448,7 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
         AgentActivity::Working
     );
 
-    // Approval prompt detected -> Blocked + unseen attention badge.
+    // Approval prompt detected -> Waiting + unseen attention badge.
     let sc3 = snap("Do you want to proceed? [y/N]", 300);
     assert!(looks_blocked_prompt(&sc3));
     assert_eq!(
@@ -455,12 +460,12 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
             false,
             t0 + Duration::from_secs(1),
         ),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
     assert_eq!(tracker.unseen_count(), 1);
     assert_eq!(tracker.next_attention_session(None), Some(s1));
 
-    // Focusing the blocked session clears its unseen badge.
+    // Focusing the waiting session clears its unseen badge.
     tracker.mark_seen(s1);
     assert_eq!(tracker.unseen_count(), 0);
 }
@@ -475,28 +480,28 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
     let s1 = SessionId::new(1);
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, None, false, false, t0),
-        AgentActivity::Unknown
+        AgentActivity::UnknownStale
     );
-    assert!(!AgentActivity::Unknown.needs_attention());
+    assert!(!AgentActivity::UnknownStale.needs_attention());
     assert_eq!(tracker.unseen_count(), 0);
     // A pending wait is evidence even without a screen.
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, None, true, false, t0),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
 
-    // A live approval prompt is blocked, and a clean exit with it still on screen is not done.
+    // A live approval prompt is waiting, and a clean exit with it still on screen is not done.
     let s2 = SessionId::new(2);
     assert_eq!(
         tracker.observe(s2, &StateInfo::Running, Some(&ask), false, false, t0),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
     let exited = StateInfo::Exited {
         status: ExitInfo::Code(0),
     };
     assert_eq!(
         tracker.observe(s2, &exited, Some(&ask), false, false, t0),
-        AgentActivity::Exited
+        AgentActivity::Error
     );
     assert_eq!(
         tracker.observe(
@@ -510,7 +515,7 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
         AgentActivity::Done
     );
 
-    // An agent suspended with Ctrl+Z leaves the shell quiet: idle, never done.
+    // An agent suspended with Ctrl+Z leaves the shell quiet: ongoing, never done.
     let s3 = SessionId::new(3);
     let suspended = snap("zsh: suspended  claude", 70);
     tracker.observe(s3, &StateInfo::Running, Some(&suspended), false, false, t0);
@@ -523,8 +528,102 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
             false,
             t0 + Duration::from_secs(10),
         ),
-        AgentActivity::Idle
+        AgentActivity::Ongoing
     );
+}
+
+#[test]
+fn background_holder_activity_and_canonical_8_states_work_without_visible_screen() {
+    use poimen_protocol::SessionActivity;
+    let mut tracker = ActivityTracker::default();
+    let t0 = Instant::now();
+    let bg = SessionId::new(42);
+
+    // A session in another tab (screen = None) reporting Waiting via holder/daemon triggers
+    // canonical Waiting state and unseen attention without switching tabs.
+    assert_eq!(
+        tracker.observe_with_reported(
+            bg,
+            &StateInfo::Running,
+            None,
+            Some(SessionActivity::Waiting),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Waiting
+    );
+    assert!(tracker.unseen_sessions().contains(&bg));
+    assert_eq!(tracker.take_entered(), vec![bg]);
+
+    // Queued while starting preserves Queued.
+    let q = SessionId::new(43);
+    assert_eq!(
+        tracker.observe_with_reported(
+            q,
+            &StateInfo::Starting,
+            None,
+            Some(SessionActivity::Queued),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Queued
+    );
+
+    // Settled reported from background stays Settled and raises no attention.
+    let settled = SessionId::new(44);
+    assert_eq!(
+        tracker.observe_with_reported(
+            settled,
+            &StateInfo::Running,
+            None,
+            Some(SessionActivity::Settled),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Settled
+    );
+    assert!(!AgentActivity::Settled.needs_attention());
+
+    // Clock/spinner redraw on a quiet screen (offset changes, content fingerprint unchanged)
+    // must NOT flip Ongoing to Working.
+    let clock_sid = SessionId::new(45);
+    let sc_a = snap("opencode > ready  14:32:01 ⠋", 100);
+    assert_eq!(
+        tracker.observe(
+            clock_sid,
+            &StateInfo::Running,
+            Some(&sc_a),
+            false,
+            false,
+            t0
+        ),
+        AgentActivity::Ongoing
+    );
+    let sc_b = snap("opencode > ready  14:32:02 ⠙", 140);
+    assert_eq!(
+        tracker.observe(
+            clock_sid,
+            &StateInfo::Running,
+            Some(&sc_b),
+            false,
+            false,
+            t0 + Duration::from_secs(10),
+        ),
+        AgentActivity::Ongoing
+    );
+
+    // All 8 canonical labels match contract 00 §3 verbatim.
+    assert_eq!(AgentActivity::Working.label(), "working");
+    assert_eq!(AgentActivity::Queued.label(), "queued");
+    assert_eq!(AgentActivity::Waiting.label(), "waiting");
+    assert_eq!(AgentActivity::Done.label(), "done");
+    assert_eq!(AgentActivity::Settled.label(), "settled");
+    assert_eq!(AgentActivity::Ongoing.label(), "ongoing");
+    assert_eq!(AgentActivity::Error.label(), "error");
+    assert_eq!(AgentActivity::UnknownStale.label(), "unknown_stale");
 }
 
 #[test]
@@ -619,7 +718,7 @@ fn empty_targets_and_scrolled_agent_rows_keep_their_ids_at_80x24() {
         state.sessions.push(SessionSummary {
             id: SessionId::new(n),
             agent_name: Some(format!("agent-{n}")),
-            activity: AgentActivity::Idle,
+            activity: AgentActivity::Ongoing,
             ..template.clone()
         });
     }
@@ -771,6 +870,8 @@ fn active_tab_shortcuts_distinguish_shifted_keys_from_pane_actions() {
 #[test]
 fn tab_strip_follows_the_active_tab_and_reserves_clickable_controls() {
     let (mut state, w1, ..) = multi_workspace_state();
+    // Tab bar is optional at < 120 cols (`14 §2`); enable explicitly to verify 80x24 strip layout.
+    state.tui.show_tab_bar = Some(true);
     let last = TabId::new(w1, 24);
     for number in 4..=24 {
         let mut s = state.sessions[0].clone();
@@ -984,9 +1085,17 @@ fn compact_pty_header_identifies_the_focused_tab_and_session() {
         state.ascii_only = ascii;
         let (_, screen) = render_metrics(&state, 80, 24);
         let header = screen.lines().next().unwrap();
-        assert!(header.contains("w2:t3 s3"), "{header}");
+        // Human-first Top Chrome (`14 §2`, `#647`): named agents show human name without `w2:t3 s3`.
+        assert!(header.contains("reviewer"), "{header}");
+        assert!(!header.contains("w2:t3 s3"), "{header}");
+        assert!(header.contains("[i]"), "{header}");
         assert!(header.contains("[Network]"), "{header}");
     }
+    // Unnamed shells fall back cleanly to `{tab} {session}`.
+    state.sessions[2].agent_name = None;
+    let (_, unnamed) = render_metrics(&state, 80, 24);
+    let header = unnamed.lines().next().unwrap();
+    assert!(header.contains("w2:t3 s3"), "{header}");
 }
 
 #[test]
@@ -1166,4 +1275,466 @@ fn actions_scroll_search_and_click_in_the_visible_window() {
             Some(Action::None)
         );
     }
+}
+
+#[test]
+fn sidebar_02_presentation_grouping_settle_snooze_and_rules_9_to_12_audit() {
+    use poimen_tui::workspace_tree::{
+        HostFilter, SidebarGrouping, SidebarPresentation, canonical_provider_name,
+    };
+
+    // Rule 10: company names are never displayed; only product names.
+    assert_eq!(canonical_provider_name("Anthropic"), "Claude");
+    assert_eq!(canonical_provider_name("openai"), "Codex");
+    assert_eq!(canonical_provider_name("Google"), "Gemini");
+    assert_eq!(
+        canonical_provider_name("anthropic/claude-opus"),
+        "claude-opus"
+    );
+    assert_eq!(canonical_provider_name("codex"), "codex");
+
+    // 02 §3.2: Presentation × Grouping matrix and automatic fallback (never by provider).
+    let (mut state, w1, w2, _t1, _t2, _t3) = multi_workspace_state();
+    assert_eq!(state.sidebar.presentation, SidebarPresentation::AllProjects);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Project);
+    assert_eq!(
+        SidebarGrouping::available_for(SidebarPresentation::SingleProject),
+        &[
+            SidebarGrouping::None,
+            SidebarGrouping::Host,
+            SidebarGrouping::Status
+        ]
+    );
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::SingleProject);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Status);
+    let single_rows = state.tree_rows();
+    // SingleProject scopes to active workspace w1 and excludes w2's reviewer.
+    assert!(
+        single_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::GroupHeader { label, .. } if label == "Waiting"))
+    );
+    assert!(
+        !single_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { agent_name: Some(n), .. } if n == "reviewer"))
+    );
+
+    // Switching to ProjectRail from Project falls back to Host and renders clickable rail tiles.
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::AllProjects);
+    state.sidebar.set_grouping(SidebarGrouping::Project);
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::ProjectRail);
+    assert_eq!(state.sidebar.grouping, SidebarGrouping::Host);
+    let (rail_metrics, rail_screen) = render_metrics(&state, 100, 28);
+    assert!(
+        rail_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectRailWorkspace(w1)),
+        "rail must expose w1 tile:\n{rail_screen}"
+    );
+    assert!(
+        rail_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectRailWorkspace(w2)),
+        "rail must expose w2 tile:\n{rail_screen}"
+    );
+
+    // AllProjects + None shows flat list with per-row project context (`02 §3.5`).
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::AllProjects);
+    state.sidebar.set_grouping(SidebarGrouping::None);
+    let flat_rows = state.tree_rows();
+    assert_eq!(flat_rows.len(), 3);
+    assert!(flat_rows.iter().all(|r| matches!(
+        r,
+        TreeRow::Pane {
+            project_context: Some(_),
+            ..
+        }
+    )));
+
+    // Settle (`s`) & Hide settled (`f`): settled ongoing session hides when hide_settled is on.
+    state.sidebar.set_grouping(SidebarGrouping::Project);
+    let s2 = SessionId::new(2); // Waiting
+    let s3 = SessionId::new(3); // Ongoing
+    assert!(state.sidebar.toggle_settle(s3));
+    assert_eq!(
+        state.sidebar.effective_activity(s3, AgentActivity::Ongoing),
+        AgentActivity::Settled
+    );
+    state.sidebar.hide_settled = true;
+    assert!(
+        !state
+            .tree_rows()
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { session, .. } if *session == s3))
+    );
+    state.sidebar.hide_settled = false;
+
+    // Snooze (`Z`) & Hide snoozed (`F`): auto-wakes when session enters Waiting (`02 §3.3`/`§3.5`).
+    let now = Instant::now();
+    assert!(
+        state
+            .sidebar
+            .toggle_snooze(s3, now, Duration::from_secs(3600))
+    );
+    state.sidebar.hide_snoozed = true;
+    assert!(
+        !state
+            .sidebar
+            .should_show_local_session(&state.sessions[2], now)
+    );
+    // Snoozing a session that transitions to Waiting wakes it immediately!
+    assert!(
+        state
+            .sidebar
+            .toggle_snooze(s2, now, Duration::from_secs(3600))
+    );
+    assert!(
+        state
+            .sidebar
+            .should_show_local_session(&state.sessions[1], now)
+    );
+    let woken = state.sidebar.prune_and_wake(&state.sessions, now);
+    assert_eq!(woken, vec![s2]);
+    assert!(!state.sidebar.is_snoozed(s2, now));
+
+    // Host filter Local/Cloud: Cloud hides local sessions.
+    state.sidebar.hide_snoozed = false;
+    state.sidebar.host_filter = HostFilter::Cloud;
+    assert!(state.tree_rows().is_empty());
+    state.sidebar.clear_filters();
+
+    // NAV keybindings for Sidebar 02 controls (`s`, `Z`, `v`, `g`, `f`, `F`, `O`, `Ctrl+1/2/3`).
+    let mut router = InputRouter::default();
+    router.focus = FocusMode::Nav;
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE)),
+        Action::SidebarToggleSettle
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT)),
+        Action::SidebarToggleSnooze
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE)),
+        Action::SidebarCyclePresentation
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+        Action::SidebarCycleGrouping
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE)),
+        Action::SidebarToggleHideSettled
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('F'), KeyModifiers::SHIFT)),
+        Action::SidebarToggleHideSnoozed
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('O'), KeyModifiers::SHIFT)),
+        Action::SidebarCycleHostFilter
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('2'), KeyModifiers::CONTROL)),
+        Action::SidebarSetPresentation(SidebarPresentation::SingleProject)
+    );
+
+    // Contract `00` Rule 9 & 10 audit across Workspaces & Agents rows:
+    // No pane or agent row may start with a status icon, and company names must never appear.
+    state.sessions[0].agent_provider = Some("Anthropic".into());
+    state.sessions[1].agent_provider = Some("OpenAI".into());
+    let (audit_metrics, audit_screen) = render_metrics(&state, 120, 32);
+    assert!(
+        !audit_screen.contains("Anthropic") && !audit_screen.contains("OpenAI"),
+        "company names must not appear:\n{audit_screen}"
+    );
+    assert!(
+        audit_screen.contains("Claude") && audit_screen.contains("Codex"),
+        "product names must appear:\n{audit_screen}"
+    );
+    assert!(
+        audit_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::CycleSidebarPresentation)
+    );
+    assert!(
+        audit_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::CycleSidebarGrouping)
+    );
+    let status_glyphs = ['!', '●', '○', '✓', '✗', '·', '◷', '?'];
+    for line in audit_screen.lines() {
+        if let Some(after_border) = line.strip_prefix('│')
+            && let Some(cell) = after_border.split('│').next()
+        {
+            let trimmed = cell.trim_start().trim_start_matches('>');
+            if trimmed.contains("lead")
+                || trimmed.contains("worker-1")
+                || trimmed.contains("reviewer")
+            {
+                let first = trimmed.chars().next().unwrap_or(' ');
+                assert!(
+                    !status_glyphs.contains(&first),
+                    "row must not lead with status glyph `{first}`: {cell:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chat_threads_surface_in_workspaces_agents_and_attention_badge_with_trailing_status() {
+    use poimen_protocol::v2::Uuid;
+    use poimen_tui::workspace_tree::{ChatThreadSummary, SidebarGrouping, SidebarPresentation};
+
+    let (mut state, w1, w2, _t1, _t2, _t3) = multi_workspace_state();
+    let waiting_tid = Uuid::now_v7();
+    let working_tid = Uuid::now_v7();
+
+    state.sidebar.chat_threads = vec![
+        ChatThreadSummary {
+            thread: waiting_tid,
+            workspace: Some(w1),
+            title: "Auth migration".into(),
+            provider: Some("Anthropic".into()),
+            activity: AgentActivity::Waiting,
+            pending_requests: 2,
+            is_focused: false,
+        },
+        ChatThreadSummary {
+            thread: working_tid,
+            workspace: Some(w2),
+            title: "Perf audit".into(),
+            provider: Some("OpenAI".into()),
+            activity: AgentActivity::Working,
+            pending_requests: 0,
+            is_focused: false,
+        },
+    ];
+
+    let (metrics, rendered) = render_metrics(&state, 120, 32);
+    // Top bar `!N` includes both unseen PTY attention (1) and waiting `:chat` thread (1) -> `!2`.
+    assert!(
+        rendered.contains("!2"),
+        "top bar should count waiting chat thread in !N:\n{rendered}"
+    );
+    // Both threads appear in Workspaces and expose clickable HitAction::FocusThread regions.
+    assert!(
+        rendered.contains("[Ch] Auth migration"),
+        "waiting chat thread must appear in Workspaces:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Anthropic") && !rendered.contains("OpenAI"),
+        "company names must not appear:\n{rendered}"
+    );
+    let focus_hits: Vec<_> = metrics
+        .regions
+        .iter()
+        .filter(|r| r.action == HitAction::FocusThread(waiting_tid))
+        .collect();
+    assert!(
+        focus_hits.len() >= 2,
+        "waiting chat thread should be clickable in both Workspaces and Agents (got {})",
+        focus_hits.len()
+    );
+
+    // Search filter `/` finds chat threads cleanly.
+    state.filter_input = "migration".into();
+    let filtered = state.tree_rows();
+    assert!(filtered.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == waiting_tid
+    )));
+    assert!(!filtered.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == working_tid
+    )));
+    state.filter_input.clear();
+
+    // Status grouping surfaces the waiting chat thread inside the Waiting group.
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::SingleProject);
+    state.sidebar.set_grouping(SidebarGrouping::Status);
+    let grouped = state.tree_rows();
+    assert!(grouped.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, activity: AgentActivity::Waiting, .. } if *thread == waiting_tid
+    )));
+    // SingleProject (w1) omits w2's thread.
+    assert!(!grouped.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == working_tid
+    )));
+}
+
+#[test]
+fn shell_80x24_uses_strictly_two_chrome_rows_and_optional_tab_bar_at_120_cols() {
+    let (mut state, ..) = multi_workspace_state();
+    // Default at 80x24: Top Chrome (row 0) + Unified Global Footer (row 23) => 22 rows for content!
+    let (m80, s80) = render_metrics(&state, 80, 24);
+    assert_eq!(
+        m80.pane_area.height, 22,
+        "80x24 must have 2 chrome rows:\n{s80}"
+    );
+    assert!(
+        !s80.contains("All PTYs"),
+        "separate summary bar must be gone:\n{s80}"
+    );
+    assert!(s80.contains("Sessions 3 | PIDs 3 | RAM 50.0 MiB"), "{s80}");
+    assert!(
+        m80.regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleSummary && r.rect.y == 0),
+        "top chrome [i] button must hit-test to ToggleSummary"
+    );
+    assert!(
+        m80.regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleSummary && r.rect.y == 23),
+        "global footer telemetry must hit-test to ToggleSummary"
+    );
+
+    // Default at 120x30: optional tab strip appears automatically (3 rows chrome).
+    let (m120, s120) = render_metrics(&state, 120, 30);
+    assert_eq!(
+        m120.pane_area.height, 27,
+        "120x30 should show tab bar:\n{s120}"
+    );
+    assert!(s120.contains("[+Tab]"), "{s120}");
+
+    // Explicit config overrides responsive default (`14 §2`).
+    state.tui.show_tab_bar = Some(false);
+    let (m140_off, _) = render_metrics(&state, 140, 40);
+    assert_eq!(m140_off.pane_area.height, 38);
+
+    state.tui.show_tab_bar = Some(true);
+    let (m80_on, s80_on) = render_metrics(&state, 80, 24);
+    assert_eq!(m80_on.pane_area.height, 21);
+    assert!(s80_on.contains("[+Tab]"), "{s80_on}");
+}
+
+#[test]
+fn session_summary_05_renders_all_sections_docks_at_140_collapses_on_narrow_or_splits_and_zooms() {
+    // Verify triggers: Ctrl+I, Ctrl-b i, NAV `i`, `<Space> i`, and `:summary`/`:info`/`:inspect`.
+    let mut router = InputRouter::default();
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+        Action::ToggleSummary
+    );
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    router.focus = FocusMode::Nav;
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    router.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE)),
+        Action::ToggleSummary
+    );
+    for cmd in [":summary", ":info", ":inspect", ":session"] {
+        assert_eq!(
+            parse_command(cmd),
+            Ok(PaletteCommand::ToggleSummary),
+            "{cmd}"
+        );
+    }
+
+    let (mut state, ..) = multi_workspace_state();
+    state.sessions[0].names.workspace = Some("api".into());
+    state.sessions[0].names.tab = Some("build".into());
+    state.summary.open_view();
+    state.summary.cwd = Some("/tmp/poimen-work".into());
+    state.summary.context_tokens = Some((42_000, 200_000));
+    state.summary.linked_work.push("PR #647 (open)".into());
+    state.summary.file_activity.push((
+        "crates/tui/src/summary.rs".into(),
+        "created".into(),
+        "lead".into(),
+    ));
+
+    // Wide terminal (>= 140 cols, single pane): docked right Secondary panel beside Main View!
+    let (m_dock, s_dock) = render_metrics(&state, 150, 45);
+    assert!(
+        m_dock.sidebar_rect.is_some(),
+        "sidebar stays visible when docked"
+    );
+    assert!(
+        m_dock.pane_area.width < 150 - 30 - 40,
+        "pane_area must shrink to make room for docked 46-col summary (got {})",
+        m_dock.pane_area.width
+    );
+    assert!(s_dock.contains("Session Summary (Ctrl+I)"), "{s_dock}");
+    // All 7 mandatory `05 §3` sections present!
+    for section in [
+        "Environment",
+        "IDs:       s1 · w1:t1 · w1:p1 · RW",
+        "Process:   pid 1001 · RAM 16.0 MiB",
+        "Folder:    /tmp/poimen-work",
+        "Repository & Work",
+        "PR #647 (open)",
+        "Context Window",
+        "21.0%",
+        "Auto-Compact Buffer",
+        "Free Space",
+        "Connectors",
+        "Agents (2)",
+        "File Activity",
+        "crates/tui/src/summary.rs",
+    ] {
+        assert!(
+            s_dock.contains(section),
+            "missing {section:?} in:\n{s_dock}"
+        );
+    }
+
+    // Narrow 80x24: auto-collapses into modal overlay, 100% pure ASCII in `--ascii` mode!
+    state.ascii_only = true;
+    let (m_narrow, s_narrow) = render_metrics(&state, 80, 24);
+    assert!(
+        s_narrow.is_ascii(),
+        "ASCII summary must stay pure ASCII:\n{s_narrow}"
+    );
+    assert!(
+        s_narrow.contains("Session Summary | j/k scroll | [z:zoom] | Esc close"),
+        "{s_narrow}"
+    );
+    assert!(
+        m_narrow.sidebar_rect.is_none(),
+        "modal clears background hit regions"
+    );
+
+    // Full-screen zoom (`z`) fills area cleanly.
+    state.summary.toggle_zoom();
+    let (_, s_zoom) = render_metrics(&state, 80, 24);
+    assert!(s_zoom.is_ascii(), "{s_zoom}");
+    assert!(s_zoom.contains("[z:restore]"), "{s_zoom}");
+
+    // Active PTY split at 160x40 also auto-collapses dock into modal (`#647`).
+    state.summary.toggle_zoom();
+    state
+        .panes
+        .split_focused(poimen_tui::split::SplitAxis::Vertical, SessionId::new(2));
+    assert!(!state.summary.is_docked(
+        ratatui::layout::Rect::new(0, 0, 160, 40),
+        state.panes.pane_count()
+    ));
 }

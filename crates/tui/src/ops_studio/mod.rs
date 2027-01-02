@@ -8,7 +8,7 @@
 
 use crate::patterns_studio::diagram::render_diagram;
 use crate::patterns_studio::forms::{FormAction, FormField, FormKind, NEW_ROLE_OPTION, StudioForm};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use poimen_config::Config;
 use poimen_config::patterns::{ResolvedPattern, resolve_all_patterns};
 use poimen_domain::flow::Flow;
@@ -21,6 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -174,6 +175,11 @@ pub struct OpsStudio {
     pub scroll_y: usize,
     dialog: Option<OpsDialog>,
     pub notice: String,
+    last_outer_area: Cell<Rect>,
+    last_list_area: Cell<Rect>,
+    last_list_offset: Cell<usize>,
+    last_detail_area: Cell<Rect>,
+    last_board_cols: Cell<[Rect; 4]>,
 }
 
 impl OpsStudio {
@@ -215,6 +221,11 @@ impl OpsStudio {
             scroll_y: 0,
             dialog: None,
             notice: String::new(),
+            last_outer_area: Cell::new(Rect::default()),
+            last_list_area: Cell::new(Rect::default()),
+            last_list_offset: Cell::new(0),
+            last_detail_area: Cell::new(Rect::default()),
+            last_board_cols: Cell::new([Rect::default(); 4]),
         }
     }
 
@@ -290,6 +301,170 @@ impl OpsStudio {
     pub fn current_topic(&self) -> Option<&Value> {
         let list = self.filtered_topics();
         list.get(self.selected_topic).copied()
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> OpsEffect {
+        if self.dialog.is_some() {
+            return OpsEffect::Stay;
+        }
+        let in_rect = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && mouse.column >= r.x
+                && mouse.column < r.x.saturating_add(r.width)
+                && mouse.row >= r.y
+                && mouse.row < r.y.saturating_add(r.height)
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if in_rect(self.last_detail_area.get()) {
+                    self.scroll_y = self.scroll_y.saturating_add(2);
+                    return OpsEffect::Stay;
+                }
+                match self.tab {
+                    OpsTab::Tasks => match self.tasks_layout {
+                        TasksLayout::List => {
+                            if self.selected_task + 1 < self.tasks.len() {
+                                self.selected_task += 1;
+                                return OpsEffect::Refresh;
+                            }
+                        }
+                        TasksLayout::Board => {
+                            let state = BOARD_COLS[self.board_col].0;
+                            let count = self
+                                .tasks
+                                .iter()
+                                .filter(|t| t["state"].as_str() == Some(state))
+                                .count();
+                            if self.board_row + 1 < count {
+                                self.board_row += 1;
+                            }
+                        }
+                    },
+                    OpsTab::Runs => {
+                        if self.selected_run + 1 < self.runs.len() {
+                            self.selected_run += 1;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                    }
+                    OpsTab::Events => {
+                        if self.selected_topic + 1 < self.filtered_topics().len() {
+                            self.selected_topic += 1;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if in_rect(self.last_detail_area.get()) {
+                    self.scroll_y = self.scroll_y.saturating_sub(2);
+                    return OpsEffect::Stay;
+                }
+                match self.tab {
+                    OpsTab::Tasks => match self.tasks_layout {
+                        TasksLayout::List => {
+                            if self.selected_task > 0 {
+                                self.selected_task -= 1;
+                                return OpsEffect::Refresh;
+                            }
+                        }
+                        TasksLayout::Board => {
+                            self.board_row = self.board_row.saturating_sub(1);
+                        }
+                    },
+                    OpsTab::Runs => {
+                        if self.selected_run > 0 {
+                            self.selected_run -= 1;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                    }
+                    OpsTab::Events => {
+                        if self.selected_topic > 0 {
+                            self.selected_topic -= 1;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let outer = self.last_outer_area.get();
+                // Top border tab selector (`1:Tasks 2:Runs 3:Events | Esc:close`).
+                if outer.width > 0 && mouse.row == outer.y {
+                    let title = format!(
+                        " Poimen Ops [{}] ({}) | 1:Tasks 2:Runs 3:Events | Esc:close ",
+                        self.tab.label(),
+                        self.workspace
+                    );
+                    let rel_x = usize::from(mouse.column.saturating_sub(outer.x.saturating_add(1)));
+                    let hits: [(&str, Option<OpsTab>); 4] = [
+                        ("1:Tasks", Some(OpsTab::Tasks)),
+                        ("2:Runs", Some(OpsTab::Runs)),
+                        ("3:Events", Some(OpsTab::Events)),
+                        ("Esc:close", None),
+                    ];
+                    for (needle, target) in hits {
+                        if let Some(pos) = title.find(needle)
+                            && rel_x >= pos
+                            && rel_x < pos + needle.len()
+                        {
+                            return match target {
+                                Some(tab) => {
+                                    self.tab = tab;
+                                    self.scroll_y = 0;
+                                    OpsEffect::Refresh
+                                }
+                                None => OpsEffect::Close,
+                            };
+                        }
+                    }
+                }
+                if self.tab == OpsTab::Tasks && self.tasks_layout == TasksLayout::Board {
+                    let cols = self.last_board_cols.get();
+                    for (ci, col_rect) in cols.iter().enumerate() {
+                        if in_rect(*col_rect) {
+                            self.board_col = ci;
+                            let state = BOARD_COLS[ci].0;
+                            let count = self
+                                .tasks
+                                .iter()
+                                .filter(|t| t["state"].as_str() == Some(state))
+                                .count();
+                            let row = (mouse.row - col_rect.y) as usize;
+                            self.board_row = row.min(count.saturating_sub(1));
+                            return OpsEffect::Refresh;
+                        }
+                    }
+                    return OpsEffect::Stay;
+                }
+                let list = self.last_list_area.get();
+                if in_rect(list) {
+                    let idx = self.last_list_offset.get() + (mouse.row - list.y) as usize;
+                    match self.tab {
+                        OpsTab::Tasks if idx < self.tasks.len() => {
+                            self.selected_task = idx;
+                            return OpsEffect::Refresh;
+                        }
+                        OpsTab::Runs if idx < self.runs.len() => {
+                            self.selected_run = idx;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                        OpsTab::Events if idx < self.filtered_topics().len() => {
+                            self.selected_topic = idx;
+                            self.scroll_y = 0;
+                            return OpsEffect::Refresh;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        OpsEffect::Stay
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> OpsEffect {
@@ -956,6 +1131,10 @@ impl OpsStudio {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, ascii: bool) {
+        self.last_outer_area.set(area);
+        self.last_list_area.set(Rect::default());
+        self.last_detail_area.set(Rect::default());
+        self.last_board_cols.set([Rect::default(); 4]);
         let sel_style = if ascii {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
@@ -1022,6 +1201,7 @@ impl OpsStudio {
                     Constraint::Percentage(25),
                 ])
                 .split(area);
+            let mut board_rects = [Rect::default(); 4];
             for (ci, (state_key, label)) in BOARD_COLS.iter().enumerate() {
                 let is_col = ci == self.board_col;
                 let col_tasks: Vec<&Value> = self
@@ -1039,6 +1219,7 @@ impl OpsStudio {
                         if is_col { "*" } else { "" }
                     ));
                 let inner = block.inner(cols[ci]);
+                board_rects[ci] = inner;
                 frame.render_widget(block, cols[ci]);
 
                 let mut lines = Vec::new();
@@ -1056,6 +1237,7 @@ impl OpsStudio {
                 }
                 frame.render_widget(Paragraph::new(lines), inner);
             }
+            self.last_board_cols.set(board_rects);
             return;
         }
 
@@ -1083,6 +1265,8 @@ impl OpsStudio {
         } else {
             0
         };
+        self.last_list_area.set(left_inner);
+        self.last_list_offset.set(off);
         let mut rows = Vec::new();
         for (i, t) in self.tasks.iter().enumerate().skip(off).take(vis_h) {
             let is_sel = i == self.selected_task;
@@ -1109,6 +1293,7 @@ impl OpsStudio {
             .border_set(box_border(ascii))
             .title(" Task Detail ");
         let right_inner = right_block.inner(panes[1]);
+        self.last_detail_area.set(right_inner);
         frame.render_widget(right_block, panes[1]);
 
         let detail = if !self.selected_task_detail.is_null() {
@@ -1184,6 +1369,8 @@ impl OpsStudio {
             .border_set(box_border(ascii))
             .title(format!(" Runs ({}) ", self.runs.len()));
         let left_inner = left_block.inner(panes[0]);
+        self.last_list_area.set(left_inner);
+        self.last_list_offset.set(0);
         frame.render_widget(left_block, panes[0]);
 
         let mut rows = Vec::new();
@@ -1210,6 +1397,7 @@ impl OpsStudio {
             .border_set(box_border(ascii))
             .title(" Live Run Diagram & Node States ");
         let right_inner = right_block.inner(panes[1]);
+        self.last_detail_area.set(right_inner);
         frame.render_widget(right_block, panes[1]);
 
         let detail = if !self.selected_run_detail.is_null() {
@@ -1303,6 +1491,8 @@ impl OpsStudio {
                 }
             ));
         let left_inner = left_block.inner(panes[0]);
+        self.last_list_area.set(left_inner);
+        self.last_list_offset.set(0);
         frame.render_widget(left_block, panes[0]);
 
         let mut rows = Vec::new();
@@ -1331,6 +1521,7 @@ impl OpsStudio {
             .border_set(box_border(ascii))
             .title(format!(" Events [{mode}] & Group Lag "));
         let right_inner = right_block.inner(panes[1]);
+        self.last_detail_area.set(right_inner);
         frame.render_widget(right_block, panes[1]);
 
         let mut lines = Vec::new();
