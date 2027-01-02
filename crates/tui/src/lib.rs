@@ -2,6 +2,7 @@
 
 pub mod accounts_studio;
 pub mod activity;
+pub mod attention;
 mod backend;
 pub mod capacity;
 mod chat;
