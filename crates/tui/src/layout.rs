@@ -46,6 +46,7 @@ pub enum OverlayMode {
     Patterns,
     Catalog,
     Work,
+    Attention,
     Help,
     /// A terminal on another machine of the network (`:remote`).
     Remote,
@@ -233,6 +234,8 @@ pub struct ViewState {
     pub history: Option<HistoryView>,
     /// Active mouse-drag or keyboard visual copy selection on a terminal pane (#640).
     pub selection: Option<crate::selection::PaneSelection>,
+    /// Unified Global Attention Inbox (`!`, `Ctrl-b !`, `:inbox`, #643).
+    pub attention: crate::attention::AttentionInbox,
 }
 
 /// Scrolled view of one pane's history, with the last search.
@@ -365,6 +368,7 @@ impl ViewState {
             OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
             OverlayMode::Patterns => self.pattern_rows.len(),
             OverlayMode::Work => self.work.lines.len(),
+            OverlayMode::Attention => self.attention.visible_items().len(),
             OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => crate::network::len(self),
@@ -585,6 +589,11 @@ pub enum HitAction {
     FocusChangesDiff,
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
+    SelectAttentionRow(usize),
+    AttentionApprove,
+    AttentionReply,
+    AttentionSnooze,
+    AttentionToggleSnoozed,
     AttachMachineIndex(usize),
     NetworkTab(crate::network::Tab),
     NetworkRow(usize),
@@ -903,8 +912,12 @@ fn render_top_bar(
         ));
     }
 
-    if !state.unseen_attention.is_empty() {
-        let badge = format!(" !{}", state.unseen_attention.len());
+    let attention_count = state
+        .attention
+        .active_count()
+        .max(state.unseen_attention.len());
+    if attention_count > 0 {
+        let badge = format!(" !{attention_count}");
         let badge_w = badge.chars().count() as u16;
         if area.height > 0 && cursor_x < area_right {
             regions.push(HitRegion {
@@ -2476,6 +2489,15 @@ fn render_modal_overlay(
             state.pattern_rows.len()
         ),
         OverlayMode::Work => format!(" Work {} | {} ", state.work.workspace, state.work.title),
+        OverlayMode::Attention => {
+            let active = state.attention.active_count();
+            let snoozed = state.attention.snoozed_count();
+            if snoozed > 0 {
+                format!(" Attention Inbox ({active} pending, {snoozed} snoozed) ")
+            } else {
+                format!(" Attention Inbox ({active} pending) ")
+            }
+        }
         OverlayMode::Remote => format!(" {} ", state.remote.title),
         OverlayMode::Catalog if state.catalog_pending.is_some() => {
             " Catalog review | y save | Esc cancel ".into()
@@ -2734,6 +2756,10 @@ fn render_modal_overlay(
             return;
         }
         OverlayMode::Work | OverlayMode::Remote => unreachable!(),
+        OverlayMode::Attention => {
+            render_attention_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
         OverlayMode::Plugins => {
             let (text, selected) = state.plugins.lines(
                 state.overlay_selected,
@@ -3000,6 +3026,130 @@ fn render_changes_modal_body(
         .border_style(diff_border_style)
         .title(diff_title);
     frame.render_widget(Paragraph::new(diff_lines).block(diff_block), diff_area);
+}
+
+fn render_attention_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let footer_h = u16::from(area.height >= 3);
+    let list_area = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(footer_h),
+    );
+    let visible = state.attention.visible_items();
+    let selected_idx = state.overlay_selected.min(visible.len().saturating_sub(1));
+
+    let mut lines = Vec::new();
+    if visible.is_empty() {
+        let msg = if state.attention.snoozed_count() > 0 && !state.attention.show_snoozed {
+            format!(
+                " No active attention items ({} snoozed; press S to show).",
+                state.attention.snoozed_count()
+            )
+        } else {
+            " All clear: no agents, chats, workflows, or joins waiting for attention.".to_string()
+        };
+        lines.push(Line::from(msg));
+    } else {
+        for (idx, row_y, item) in visible_rows(&visible, selected_idx, list_area.height) {
+            let is_sel = idx == selected_idx;
+            let (left, trailing) = crate::attention::format_attention_row(
+                item,
+                is_sel,
+                list_area.width as usize,
+                ascii,
+            );
+            let left_w = Span::raw(&left).width();
+            let trailing_w = Span::raw(&trailing).width();
+            let pad = (list_area.width as usize).saturating_sub(left_w + trailing_w);
+            let row_style = if is_sel {
+                if ascii {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .bg(palette.selection_bg)
+                        .fg(palette.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                }
+            } else {
+                Style::default()
+            };
+            let status_style = if is_sel {
+                row_style
+            } else {
+                activity_style(item.status, ascii, palette)
+            };
+            let row_rect = Rect::new(list_area.x, list_area.y + row_y, list_area.width, 1);
+            regions.push(HitRegion {
+                rect: row_rect,
+                action: HitAction::SelectAttentionRow(idx),
+            });
+            lines.push(Line::from(vec![
+                Span::styled(left, row_style),
+                Span::styled(" ".repeat(pad), row_style),
+                Span::styled(trailing, status_style),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), list_area);
+
+    if footer_h > 0 {
+        let foot_y = list_area.y + list_area.height;
+        let snooze_toggle_lbl = if state.attention.show_snoozed {
+            "[S Hide snoozed]"
+        } else {
+            "[S Show snoozed]"
+        };
+        let buttons: &[(&str, HitAction)] = &[
+            ("[Enter Open]", HitAction::SelectAttentionRow(selected_idx)),
+            ("[a Approve]", HitAction::AttentionApprove),
+            ("[r Reply]", HitAction::AttentionReply),
+            ("[s Snooze]", HitAction::AttentionSnooze),
+            (snooze_toggle_lbl, HitAction::AttentionToggleSnoozed),
+        ];
+        let mut x = area.x;
+        let mut spans = Vec::new();
+        let btn_style = if ascii {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(palette.accent_pty)
+                .add_modifier(Modifier::BOLD)
+        };
+        for (i, &(label, action)) in buttons.iter().enumerate() {
+            let w = label.chars().count() as u16;
+            if x.saturating_add(w) > area.right() {
+                break;
+            }
+            if i > 0 {
+                spans.push(Span::raw(" "));
+                x = x.saturating_add(1);
+                if x.saturating_add(w) > area.right() {
+                    break;
+                }
+            }
+            regions.push(HitRegion {
+                rect: Rect::new(x, foot_y, w, 1),
+                action,
+            });
+            spans.push(Span::styled(label, btn_style));
+            x = x.saturating_add(w);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, foot_y, area.width, 1),
+        );
+    }
 }
 
 fn render_tasks_modal_body(

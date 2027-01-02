@@ -145,6 +145,13 @@ impl ChatDock {
         Ok(())
     }
 
+    pub(crate) fn pending_attention_items(&self) -> Vec<crate::attention::ChatAttentionSignal> {
+        self.chats
+            .iter()
+            .flat_map(Chat::pending_attention_items)
+            .collect()
+    }
+
     pub(crate) fn tick(&mut self) -> bool {
         let mut changed = false;
         for chat in &mut self.chats {

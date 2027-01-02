@@ -373,7 +373,9 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
                 _ => Err("usage: :resize < | > | + | - | =".to_string()),
             }
         }
-        "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
+        "nb" | "next-blocked" | "attention" | "inbox" | "bandeja" => {
+            Ok(PaletteCommand::JumpNextAttention)
+        }
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
         "reload" | "source" => Ok(PaletteCommand::ReloadConfig),
