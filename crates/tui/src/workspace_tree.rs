@@ -6,8 +6,21 @@ use crate::layout::SessionSummary;
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
 use poimen_protocol::TopologyEntry;
+use poimen_protocol::v2::Uuid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+
+/// Live summary of a `:chat` thread surfaced in `Workspaces` and `Agents` (#644).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatThreadSummary {
+    pub thread: Uuid,
+    pub workspace: Option<WorkspaceId>,
+    pub title: String,
+    pub provider: Option<String>,
+    pub activity: AgentActivity,
+    pub pending_requests: usize,
+    pub is_focused: bool,
+}
 
 /// Default snooze duration when toggling snooze from the Sidebar (`02 §3.5`).
 pub const DEFAULT_SIDEBAR_SNOOZE: Duration = Duration::from_secs(60 * 60);
@@ -172,6 +185,8 @@ pub struct SidebarState {
     pub snoozed_sessions: BTreeMap<SessionId, Instant>,
     /// Collapsed Host/Status group headers (`key`).
     pub collapsed_groups: BTreeSet<String>,
+    /// Live `:chat` thread summaries surfaced in `Workspaces` and `Agents` (#644).
+    pub chat_threads: Vec<ChatThreadSummary>,
 }
 
 impl SidebarState {
@@ -413,6 +428,17 @@ pub enum TreeRow {
         /// Whether this session is currently snoozed (`02 §3.5`).
         snoozed: bool,
     },
+    /// A `:chat` thread surfaced directly inside `Workspaces` (#644).
+    Thread {
+        thread: Uuid,
+        workspace: Option<WorkspaceId>,
+        title: String,
+        provider: Option<String>,
+        activity: AgentActivity,
+        pending_requests: usize,
+        is_focused: bool,
+        project_context: Option<String>,
+    },
     /// Another machine of the network, below the local workspaces.
     Machine {
         id: String,
@@ -431,10 +457,12 @@ pub enum TreeRow {
     },
 }
 
-/// One entry in the Herdr-style live Agents panel.
+/// One entry in the Herdr-style live Agents panel (PTY sessions and `:chat` threads, #644).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPanelEntry {
     pub session: SessionId,
+    /// When `Some`, this row represents a `:chat` thread rather than a PTY session.
+    pub thread: Option<Uuid>,
     pub display_name: String,
     pub role: Option<String>,
     pub provider: Option<String>,
@@ -519,6 +547,7 @@ pub(crate) fn workspace_tree(
 ) -> Vec<TreeRow> {
     workspace_tree_with_sidebar(
         sessions,
+        &[],
         directory,
         None,
         active_tab,
@@ -534,6 +563,7 @@ pub(crate) fn workspace_tree(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn workspace_tree_with_sidebar(
     sessions: &[SessionSummary],
+    chat_threads: &[ChatThreadSummary],
     directory: &Directory,
     active_workspace: Option<WorkspaceId>,
     active_tab: Option<TabId>,
@@ -547,9 +577,9 @@ pub(crate) fn workspace_tree_with_sidebar(
     let filter_lc = filter.trim().to_ascii_lowercase();
     let scoped_ws = match sidebar.presentation {
         SidebarPresentation::AllProjects => None,
-        SidebarPresentation::SingleProject | SidebarPresentation::ProjectRail => {
-            active_workspace.or_else(|| sessions.iter().find_map(|s| s.workspace))
-        }
+        SidebarPresentation::SingleProject | SidebarPresentation::ProjectRail => active_workspace
+            .or_else(|| sessions.iter().find_map(|s| s.workspace))
+            .or_else(|| chat_threads.iter().find_map(|t| t.workspace)),
     };
     let matches_filter = |s: &SessionSummary| -> bool {
         if let Some(ws) = scoped_ws
@@ -578,6 +608,74 @@ pub(crate) fn workspace_tree_with_sidebar(
                 .is_some_and(|w| w.to_string().to_ascii_lowercase().contains(&filter_lc))
             || s.tab
                 .is_some_and(|t| t.to_string().to_ascii_lowercase().contains(&filter_lc))
+    };
+
+    let matches_thread = |t: &ChatThreadSummary| -> bool {
+        if sidebar.host_filter == HostFilter::Cloud {
+            return false;
+        }
+        if let Some(ws) = scoped_ws
+            && t.workspace != Some(ws)
+        {
+            return false;
+        }
+        if t.activity != AgentActivity::Waiting {
+            if sidebar.hide_settled && t.activity == AgentActivity::Settled {
+                return false;
+            }
+            if !sidebar.status_filter.is_empty() && !sidebar.status_filter.contains(&t.activity) {
+                return false;
+            }
+        }
+        if filter_lc.is_empty() {
+            return true;
+        }
+        t.title.to_ascii_lowercase().contains(&filter_lc)
+            || t.provider
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(&filter_lc))
+            || t.workspace
+                .is_some_and(|w| w.to_string().to_ascii_lowercase().contains(&filter_lc))
+            || t.thread
+                .to_string()
+                .to_ascii_lowercase()
+                .contains(&filter_lc)
+    };
+
+    let ws_name_for = |ws: WorkspaceId| -> Option<String> {
+        sessions
+            .iter()
+            .find(|s| s.workspace == Some(ws))
+            .and_then(|s| s.names.workspace.clone())
+            .or_else(|| {
+                directory
+                    .get(&TopologyEntry {
+                        workspace: ws,
+                        tab: None,
+                    })
+                    .cloned()
+                    .flatten()
+            })
+            .or_else(|| Some(ws.to_string()))
+    };
+
+    let make_thread_row = |t: &ChatThreadSummary, include_project_ctx: bool| -> TreeRow {
+        TreeRow::Thread {
+            thread: t.thread,
+            workspace: t.workspace,
+            title: t.title.clone(),
+            provider: t
+                .provider
+                .as_deref()
+                .map(canonical_provider_name)
+                .filter(|p| !p.is_empty()),
+            activity: t.activity,
+            pending_requests: t.pending_requests,
+            is_focused: t.is_focused,
+            project_context: include_project_ctx
+                .then(|| t.workspace.and_then(&ws_name_for))
+                .flatten(),
+        }
     };
 
     let make_pane_row = |s: &SessionSummary, include_project_ctx: bool| -> TreeRow {
@@ -611,16 +709,25 @@ pub(crate) fn workspace_tree_with_sidebar(
 
     match effective_grouping {
         SidebarGrouping::None => {
-            return sessions
+            let mut rows: Vec<TreeRow> = sessions
                 .iter()
                 .filter(|s| matches_filter(s))
                 .map(|s| make_pane_row(s, show_project_ctx))
                 .collect();
+            rows.extend(
+                chat_threads
+                    .iter()
+                    .filter(|t| matches_thread(t))
+                    .map(|t| make_thread_row(t, show_project_ctx)),
+            );
+            return rows;
         }
         SidebarGrouping::Host => {
             let local: Vec<&SessionSummary> =
                 sessions.iter().filter(|s| matches_filter(s)).collect();
-            if local.is_empty() {
+            let local_threads: Vec<&ChatThreadSummary> =
+                chat_threads.iter().filter(|t| matches_thread(t)).collect();
+            if local.is_empty() && local_threads.is_empty() {
                 return Vec::new();
             }
             let key = "host:local".to_string();
@@ -629,11 +736,11 @@ pub(crate) fn workspace_tree_with_sidebar(
                 sidebar
                     .effective_activity(s.id, s.activity)
                     .needs_attention()
-            });
+            }) || local_threads.iter().any(|t| t.activity.needs_attention());
             let mut rows = vec![TreeRow::GroupHeader {
                 key,
                 label: "Local Machine".to_string(),
-                count: local.len(),
+                count: local.len() + local_threads.len(),
                 collapsed,
                 has_attention,
             }];
@@ -643,17 +750,34 @@ pub(crate) fn workspace_tree_with_sidebar(
                         .into_iter()
                         .map(|s| make_pane_row(s, show_project_ctx)),
                 );
+                rows.extend(
+                    local_threads
+                        .into_iter()
+                        .map(|t| make_thread_row(t, show_project_ctx)),
+                );
             }
             return rows;
         }
         SidebarGrouping::Status => {
-            let mut by_status: BTreeMap<AgentActivity, Vec<&SessionSummary>> = BTreeMap::new();
+            let mut by_status: BTreeMap<AgentActivity, Vec<TreeRow>> = BTreeMap::new();
             for s in sessions {
                 if !matches_filter(s) {
                     continue;
                 }
                 let eff = sidebar.effective_activity(s.id, s.activity);
-                by_status.entry(eff).or_default().push(s);
+                by_status
+                    .entry(eff)
+                    .or_default()
+                    .push(make_pane_row(s, show_project_ctx));
+            }
+            for t in chat_threads {
+                if !matches_thread(t) {
+                    continue;
+                }
+                by_status
+                    .entry(t.activity)
+                    .or_default()
+                    .push(make_thread_row(t, show_project_ctx));
             }
             let mut rows = Vec::new();
             for (activity, items) in by_status {
@@ -677,11 +801,7 @@ pub(crate) fn workspace_tree_with_sidebar(
                     has_attention: activity.needs_attention(),
                 });
                 if !collapsed {
-                    rows.extend(
-                        items
-                            .into_iter()
-                            .map(|s| make_pane_row(s, show_project_ctx)),
-                    );
+                    rows.extend(items);
                 }
             }
             return rows;
@@ -689,9 +809,11 @@ pub(crate) fn workspace_tree_with_sidebar(
         SidebarGrouping::Project => {}
     }
 
-    // Group sessions by Workspace -> Tab; sessions without topology fall under a virtual ungrouped tail.
+    // Group sessions by Workspace -> Tab; threads attach to their workspace (or ungrouped tail).
     let mut by_ws: BTreeMap<WorkspaceId, BTreeMap<TabId, Vec<&SessionSummary>>> = BTreeMap::new();
+    let mut threads_by_ws: BTreeMap<WorkspaceId, Vec<&ChatThreadSummary>> = BTreeMap::new();
     let mut ungrouped: Vec<&SessionSummary> = Vec::new();
+    let mut ungrouped_threads: Vec<&ChatThreadSummary> = Vec::new();
 
     if sidebar.host_filter != HostFilter::Cloud && !sidebar.has_active_filters() {
         for (node, name) in directory {
@@ -722,15 +844,27 @@ pub(crate) fn workspace_tree_with_sidebar(
             ungrouped.push(s);
         }
     }
+    for t in chat_threads {
+        if !matches_thread(t) {
+            continue;
+        }
+        if let Some(ws) = t.workspace {
+            by_ws.entry(ws).or_default();
+            threads_by_ws.entry(ws).or_default().push(t);
+        } else {
+            ungrouped_threads.push(t);
+        }
+    }
 
     let mut rows = Vec::new();
     for (ws, tabs) in by_ws {
-        let pane_count: usize = tabs.values().map(Vec::len).sum();
+        let ws_threads = threads_by_ws.get(&ws).map_or(&[][..], Vec::as_slice);
+        let pane_count: usize = tabs.values().map(Vec::len).sum::<usize>() + ws_threads.len();
         let has_attention = tabs.values().flatten().any(|s| {
             sidebar
                 .effective_activity(s.id, s.activity)
                 .needs_attention()
-        });
+        }) || ws_threads.iter().any(|t| t.activity.needs_attention());
         let ws_collapsed = collapsed_workspaces.contains(&ws) && filter_lc.is_empty();
         rows.push(TreeRow::Workspace {
             id: ws,
@@ -780,10 +914,16 @@ pub(crate) fn workspace_tree_with_sidebar(
                 rows.push(make_pane_row(s, false));
             }
         }
+        for t in ws_threads {
+            rows.push(make_thread_row(t, false));
+        }
     }
 
     for s in ungrouped {
         rows.push(make_pane_row(s, false));
+    }
+    for t in ungrouped_threads {
+        rows.push(make_thread_row(t, false));
     }
 
     rows
@@ -844,6 +984,7 @@ pub fn build_agents_panel(
 ) -> Vec<AgentPanelEntry> {
     build_agents_panel_with_sidebar(
         sessions,
+        &[],
         focused_session,
         unseen_attention,
         &SidebarState::default(),
@@ -853,6 +994,7 @@ pub fn build_agents_panel(
 
 pub(crate) fn build_agents_panel_with_sidebar(
     sessions: &[SessionSummary],
+    chat_threads: &[ChatThreadSummary],
     focused_session: Option<SessionId>,
     unseen_attention: &BTreeSet<SessionId>,
     sidebar: &SidebarState,
@@ -863,6 +1005,7 @@ pub(crate) fn build_agents_panel_with_sidebar(
         .filter(|s| sidebar.should_show_local_session(s, now))
         .map(|s| AgentPanelEntry {
             session: s.id,
+            thread: None,
             display_name: display_name(s),
             role: s.agent_role.clone(),
             provider: s
@@ -880,12 +1023,46 @@ pub(crate) fn build_agents_panel_with_sidebar(
         })
         .collect();
 
+    if sidebar.host_filter != HostFilter::Cloud {
+        for t in chat_threads {
+            if t.activity != AgentActivity::Waiting {
+                if sidebar.hide_settled && t.activity == AgentActivity::Settled {
+                    continue;
+                }
+                if !sidebar.status_filter.is_empty() && !sidebar.status_filter.contains(&t.activity)
+                {
+                    continue;
+                }
+            }
+            entries.push(AgentPanelEntry {
+                session: SessionId::new(0),
+                thread: Some(t.thread),
+                display_name: t.title.clone(),
+                role: Some("chat".to_string()),
+                provider: t
+                    .provider
+                    .as_deref()
+                    .map(canonical_provider_name)
+                    .filter(|p| !p.is_empty()),
+                workspace: t.workspace,
+                tab: None,
+                activity: t.activity,
+                unseen: t.pending_requests > 0,
+                snoozed: false,
+                is_focused: t.is_focused,
+                mark: Some("Ch"),
+            });
+        }
+    }
+
     // Named agents and blocked/working sessions surface to the top.
     entries.sort_by(|a, b| {
         a.activity
             .cmp(&b.activity)
             .then_with(|| b.unseen.cmp(&a.unseen))
+            .then_with(|| a.thread.is_some().cmp(&b.thread.is_some()))
             .then_with(|| a.session.cmp(&b.session))
+            .then_with(|| a.display_name.cmp(&b.display_name))
     });
     entries
 }

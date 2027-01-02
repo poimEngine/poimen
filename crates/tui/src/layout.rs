@@ -414,10 +414,11 @@ impl ViewState {
                 let pane = self.session_by_id(*session)?;
                 Some((pane.pane_id.clone()?, pane.names.pane.clone()))
             }
-            // Another machine's names or group headers are not ours to rename.
-            TreeRow::GroupHeader { .. } | TreeRow::Machine { .. } | TreeRow::RemotePane { .. } => {
-                None
-            }
+            // Another machine's names, chat threads, or group headers are not renamed via topology rename.
+            TreeRow::GroupHeader { .. }
+            | TreeRow::Thread { .. }
+            | TreeRow::Machine { .. }
+            | TreeRow::RemotePane { .. } => None,
         }
     }
 
@@ -444,6 +445,7 @@ impl ViewState {
     fn local_tree_rows(&self) -> Vec<TreeRow> {
         workspace_tree_with_sidebar(
             &self.sessions,
+            &self.sidebar.chat_threads,
             &self.directory,
             self.active_workspace,
             self.active_tab,
@@ -574,6 +576,7 @@ pub enum HitAction {
     ConfirmClose,
     CancelClose,
     FocusAgent(SessionId),
+    FocusThread(poimen_protocol::v2::Uuid),
     ToggleFocusMode,
     ToggleReadOnly,
     ToggleSidebar,
@@ -928,10 +931,16 @@ fn render_top_bar(
         ));
     }
 
+    let waiting_threads = state
+        .sidebar
+        .chat_threads
+        .iter()
+        .filter(|t| t.activity.needs_attention())
+        .count();
     let attention_count = state
         .attention
         .active_count()
-        .max(state.unseen_attention.len());
+        .max(state.unseen_attention.len() + waiting_threads);
     if attention_count > 0 {
         let badge = format!(" !{attention_count}");
         let badge_w = badge.chars().count() as u16;
@@ -1187,7 +1196,8 @@ fn render_workspace_and_agents_sidebar(
             area
         };
 
-    let agents = (state.sessions.len().min(u16::MAX as usize) as u16)
+    let total_agents = state.sessions.len() + state.sidebar.chat_threads.len();
+    let agents = (total_agents.min(u16::MAX as usize) as u16)
         .saturating_add(2)
         .max(3)
         .min(body_area.height.saturating_mul(2) / 5);
@@ -1499,6 +1509,49 @@ fn render_workspace_tree_panel(
                         Some((status_text, activity_style(*activity, ascii, palette)));
                     (label, HitAction::FocusPane(*session), style)
                 }
+                TreeRow::Thread {
+                    thread,
+                    title,
+                    provider,
+                    activity,
+                    pending_requests,
+                    is_focused,
+                    project_context,
+                    ..
+                } => {
+                    // Contract `00` Rules 9 & 10: identity + product name on the left, status trailing on the right.
+                    let icon = activity.icon(ascii);
+                    let marker = if *is_focused { ">" } else { " " };
+                    let indent = if flat_or_grouped { " " } else { "  " };
+                    let prov = provider
+                        .as_deref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default();
+                    let proj = project_context
+                        .as_deref()
+                        .map(|p| format!(" · {p}"))
+                        .unwrap_or_default();
+                    let label = format!("{indent}{marker}[Ch] {title}{prov}{proj}");
+                    let status_text = if *pending_requests > 1 {
+                        format!("{pending_requests}{icon}")
+                    } else {
+                        icon.to_string()
+                    };
+                    let style = if *is_focused {
+                        if ascii {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(palette.accent_pty)
+                                .add_modifier(Modifier::BOLD)
+                        }
+                    } else {
+                        Style::default()
+                    };
+                    trailing_status =
+                        Some((status_text, activity_style(*activity, ascii, palette)));
+                    (label, HitAction::FocusThread(*thread), style)
+                }
                 TreeRow::Machine {
                     id,
                     status,
@@ -1614,6 +1667,7 @@ fn render_agents_panel(
     let border_set = active_border_set(state);
     let entries = build_agents_panel_with_sidebar(
         &state.sessions,
+        &state.sidebar.chat_threads,
         state.panes.focused(),
         &state.unseen_attention,
         &state.sidebar,
@@ -1732,9 +1786,13 @@ fn render_agents_panel(
                 activity_style(entry.activity, ascii, palette)
             };
             if inner.width > 0 {
+                let action = match entry.thread {
+                    Some(tid) => HitAction::FocusThread(tid),
+                    None => HitAction::FocusAgent(entry.session),
+                };
                 regions.push(HitRegion {
                     rect: Rect::new(inner.x, inner.y.saturating_add(y as u16), inner.width, 1),
-                    action: HitAction::FocusAgent(entry.session),
+                    action,
                 });
             }
             lines.push(Line::from(vec![

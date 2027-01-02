@@ -1483,3 +1483,89 @@ fn sidebar_02_presentation_grouping_settle_snooze_and_rules_9_to_12_audit() {
         }
     }
 }
+
+#[test]
+fn chat_threads_surface_in_workspaces_agents_and_attention_badge_with_trailing_status() {
+    use poimen_protocol::v2::Uuid;
+    use poimen_tui::workspace_tree::{ChatThreadSummary, SidebarGrouping, SidebarPresentation};
+
+    let (mut state, w1, w2, _t1, _t2, _t3) = multi_workspace_state();
+    let waiting_tid = Uuid::now_v7();
+    let working_tid = Uuid::now_v7();
+
+    state.sidebar.chat_threads = vec![
+        ChatThreadSummary {
+            thread: waiting_tid,
+            workspace: Some(w1),
+            title: "Auth migration".into(),
+            provider: Some("Anthropic".into()),
+            activity: AgentActivity::Waiting,
+            pending_requests: 2,
+            is_focused: false,
+        },
+        ChatThreadSummary {
+            thread: working_tid,
+            workspace: Some(w2),
+            title: "Perf audit".into(),
+            provider: Some("OpenAI".into()),
+            activity: AgentActivity::Working,
+            pending_requests: 0,
+            is_focused: false,
+        },
+    ];
+
+    let (metrics, rendered) = render_metrics(&state, 120, 32);
+    // Top bar `!N` includes both unseen PTY attention (1) and waiting `:chat` thread (1) -> `!2`.
+    assert!(
+        rendered.contains("!2"),
+        "top bar should count waiting chat thread in !N:\n{rendered}"
+    );
+    // Both threads appear in Workspaces and expose clickable HitAction::FocusThread regions.
+    assert!(
+        rendered.contains("[Ch] Auth migration"),
+        "waiting chat thread must appear in Workspaces:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Anthropic") && !rendered.contains("OpenAI"),
+        "company names must not appear:\n{rendered}"
+    );
+    let focus_hits: Vec<_> = metrics
+        .regions
+        .iter()
+        .filter(|r| r.action == HitAction::FocusThread(waiting_tid))
+        .collect();
+    assert!(
+        focus_hits.len() >= 2,
+        "waiting chat thread should be clickable in both Workspaces and Agents (got {})",
+        focus_hits.len()
+    );
+
+    // Search filter `/` finds chat threads cleanly.
+    state.filter_input = "migration".into();
+    let filtered = state.tree_rows();
+    assert!(filtered.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == waiting_tid
+    )));
+    assert!(!filtered.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == working_tid
+    )));
+    state.filter_input.clear();
+
+    // Status grouping surfaces the waiting chat thread inside the Waiting group.
+    state
+        .sidebar
+        .set_presentation(SidebarPresentation::SingleProject);
+    state.sidebar.set_grouping(SidebarGrouping::Status);
+    let grouped = state.tree_rows();
+    assert!(grouped.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, activity: AgentActivity::Waiting, .. } if *thread == waiting_tid
+    )));
+    // SingleProject (w1) omits w2's thread.
+    assert!(!grouped.iter().any(|r| matches!(
+        r,
+        TreeRow::Thread { thread, .. } if *thread == working_tid
+    )));
+}
