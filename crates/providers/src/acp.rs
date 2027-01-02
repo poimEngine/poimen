@@ -47,6 +47,7 @@ pub enum Fault {
     /// Older than this one, which is the first that was tried.
     Old(&'static str),
     SignIn,
+    Model,
     Mode,
     Message,
     TooLarge,
@@ -62,6 +63,7 @@ impl Fault {
         match self {
             Self::Version | Self::Old(_) => "agent_version",
             Self::SignIn => "agent_sign_in",
+            Self::Model => "agent_model",
             Self::Mode => "agent_mode",
             Self::Message => "agent_message",
             Self::TooLarge => "agent_message_too_large",
@@ -84,6 +86,7 @@ impl std::fmt::Display for Fault {
                 return write!(f, "This agent is too old. Install {tried} or later.");
             }
             Self::SignIn => SIGN_IN,
+            Self::Model => "The adapter did not offer or confirm the selected model.",
             Self::Mode => "The agent did not confirm or did not keep its permission mode.",
             Self::Message => "The agent sent a message that Poimen does not understand.",
             Self::TooLarge => "The agent sent more than Poimen accepts.",
@@ -153,6 +156,7 @@ enum Phase {
     NewSession,
     /// Waiting for `session/resume` or `session/fork`.
     Continue,
+    SetModel,
     SetMode,
     Ready,
     Prompt {
@@ -209,9 +213,34 @@ impl Asked {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeBilling {
+    CodexSubscription,
+    CodexApi,
+    ClaudeApi,
+    ClaudeCloud,
+}
+
+impl NativeBilling {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CodexSubscription => "Codex subscription",
+            Self::CodexApi => "OpenAI API",
+            Self::ClaudeApi => "Claude API",
+            Self::ClaudeCloud => "Claude cloud",
+        }
+    }
+}
+
 /// One connection with one session. Another process can go on with a copy.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Acp {
+    #[serde(default)]
+    billing: Option<NativeBilling>,
+    #[serde(default)]
+    billing_confirmed: bool,
+    #[serde(default)]
+    pinned_model: Option<String>,
     cwd: String,
     mode: String,
     /// The mode for the next turn, chosen while the agent was changing to `mode`.
@@ -461,6 +490,9 @@ impl Acp {
     /// confirms that it can. Otherwise it starts a new session.
     pub fn start_from(cwd: &str, mode: &str, origin: Origin) -> (Self, String) {
         let mut acp = Self {
+            billing: None,
+            billing_confirmed: false,
+            pinned_model: None,
             cwd: cwd.into(),
             mode: mode.into(),
             next_mode: None,
@@ -493,6 +525,19 @@ impl Acp {
             }),
         );
         (acp, first)
+    }
+
+    pub fn require_model(&mut self, model: String) -> Result<(), Fault> {
+        if self.phase != Phase::Initialize || !poimen_domain::flow::model_id(&model) {
+            return Err(Fault::Model);
+        }
+        self.pinned_model = Some(model);
+        Ok(())
+    }
+
+    pub fn require_billing(&mut self, billing: NativeBilling) {
+        self.billing = Some(billing);
+        self.billing_confirmed = false;
     }
 
     /// The modes to which the agent can change when the user accepts that.
@@ -686,13 +731,47 @@ impl Acp {
                     self.limit_resets_ms = Some(at);
                 }
             }
+            (Some("_auth/status_update"), None)
+                if matches!(
+                    self.billing,
+                    Some(NativeBilling::CodexSubscription | NativeBilling::CodexApi)
+                ) =>
+            {
+                let kind = message["params"]["authStatus"]["kind"].as_str();
+                self.billing_confirmed = matches!(
+                    (self.billing, kind),
+                    (Some(NativeBilling::CodexSubscription), Some("account"))
+                        | (Some(NativeBilling::CodexApi), Some("api_key"))
+                );
+                if self.in_turn() && !self.billing_confirmed {
+                    return Err(Fault::SignIn);
+                }
+            }
             (Some("auth/status_update"), None) => {
                 let accounts = message["params"]["accounts"].as_array();
                 let active = accounts.into_iter().flatten().find(|a| a["active"] == true);
-                self.account = active
-                    .and_then(|a| a["label"].as_str())
-                    .filter(|l| !l.is_empty() && l.len() <= MAX_ITEM_NAME)
-                    .map(str::to_owned);
+                if let Some(billing) = self.billing {
+                    let status = &message["params"];
+                    match billing {
+                        NativeBilling::ClaudeApi | NativeBilling::ClaudeCloud => {
+                            self.billing_confirmed = claude_api_authenticated(
+                                status,
+                                billing == NativeBilling::ClaudeCloud,
+                            );
+                        }
+                        _ if status["state"] != "authenticated" => self.billing_confirmed = false,
+                        _ => {}
+                    }
+                    if self.in_turn() && !self.billing_confirmed {
+                        return Err(Fault::SignIn);
+                    }
+                    self.account = self.billing_confirmed.then(|| billing.label().to_owned());
+                } else {
+                    self.account = active
+                        .and_then(|a| a["label"].as_str())
+                        .filter(|l| !l.is_empty() && l.len() <= MAX_ITEM_NAME)
+                        .map(str::to_owned);
+                }
             }
             // Nobody waits for an answer to any other notification.
             (Some(_), None) => {}
@@ -727,6 +806,14 @@ impl Acp {
         }
         match (self.phase, error) {
             (Phase::SetMode, Some(_)) => return Err(Fault::Mode),
+            (Phase::SetModel, Some(_)) => return Err(Fault::Model),
+            (Phase::SetModel, None) => {
+                let option = model_option(&result["configOptions"])?;
+                if option["currentValue"].as_str() != self.pinned_model.as_deref() {
+                    return Err(Fault::Model);
+                }
+                step.send.push(self.ask_mode());
+            }
             // The session is gone or cannot be copied: start a new one.
             (Phase::Continue, Some(code)) if code != AUTH_REQUIRED => {
                 return self.new_session(step);
@@ -847,6 +934,30 @@ impl Acp {
         }
         step.events
             .push(AgentEvent::ProviderSession(session.into()));
+        if let Some(model) = &self.pinned_model {
+            let option = model_option(&result["configOptions"])?;
+            if option["currentValue"] != model.as_str() {
+                let choices = option["options"].as_array().ok_or(Fault::Model)?;
+                let offered = |o: &Value| o["value"] == model.as_str();
+                if !choices.iter().any(|o| {
+                    offered(o)
+                        || o["options"]
+                            .as_array()
+                            .is_some_and(|group| group.iter().any(offered))
+                }) {
+                    return Err(Fault::Model);
+                }
+                let id = option["id"]
+                    .as_str()
+                    .filter(|s| s.len() <= MAX_ITEM_NAME && !s.is_empty())
+                    .ok_or(Fault::Model)?;
+                self.phase = Phase::SetModel;
+                let params = json!({"sessionId":session,"configId":id,"value":model});
+                step.send
+                    .push(self.ask("session/set_config_option", params));
+                return Ok(());
+            }
+        }
         step.send.push(self.ask_mode());
         Ok(())
     }
@@ -1117,6 +1228,12 @@ impl Acp {
             }
             "current_mode_update" => return self.keeps_mode(&update["currentModeId"]),
             "config_option_update" => {
+                if let Some(model) = &self.pinned_model
+                    && (self.ready() || self.in_turn() || self.phase == Phase::SetMode)
+                    && model_option(&update["configOptions"])?["currentValue"] != model.as_str()
+                {
+                    return Err(Fault::Model);
+                }
                 let options = update["configOptions"].as_array().ok_or(Fault::Message)?;
                 return options
                     .iter()
@@ -1265,6 +1382,40 @@ impl Acp {
         events.push(AgentEvent::Close { item, ending });
         Ok(())
     }
+}
+
+fn model_option(options: &Value) -> Result<&Value, Fault> {
+    let mut matches = options
+        .as_array()
+        .ok_or(Fault::Model)?
+        .iter()
+        .filter(|option| {
+            option["type"] == "select" && (option["category"] == "model" || option["id"] == "model")
+        });
+    let selected = matches.next().ok_or(Fault::Model)?;
+    if matches.next().is_some() {
+        return Err(Fault::Model);
+    }
+    Ok(selected)
+}
+
+pub fn claude_api_authenticated(status: &Value, cloud: bool) -> bool {
+    status["state"] == "authenticated"
+        && status["accounts"].as_array().is_some_and(|accounts| {
+            let mut active = accounts.iter().filter(|a| a["active"] == true);
+            active.next().is_some_and(|a| {
+                let kind = a["_meta"]["claudeCode"]["kind"].as_str();
+                if cloud {
+                    kind == Some("external")
+                        && matches!(
+                            a["label"].as_str(),
+                            Some("AWS Bedrock" | "Google Vertex AI" | "Azure AI Foundry")
+                        )
+                } else {
+                    kind == Some("api_key")
+                }
+            }) && active.next().is_none()
+        })
 }
 
 #[cfg(test)]

@@ -44,6 +44,45 @@ fn preview_reads_both_formats_without_a_runtime_and_never_opens_a_terminal() {
         );
     }
     assert_eq!(revisions[0], revisions[1]);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/flows/relationships-v3.toml");
+    let output = run(&path);
+    assert!(output.status.success(), "{output:?}");
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["ready"], serde_json::json!(["lead"]));
+    assert_eq!(v["compiled"]["activation"].as_object().unwrap().len(), 4);
+    assert!(v["compiled"]["activation"].get("handover").is_none());
+    assert_eq!(v["compiled"]["reports"]["coder"]["owner"], "lead");
+    for (subcommand, flags) in [
+        (
+            "start",
+            vec!["--workspace", "w1", "--revision", "abc", "--", "task"],
+        ),
+        ("run", vec!["--", "task"]),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_poimen"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &home)
+            .current_dir(&home)
+            .args(["pattern", subcommand])
+            .arg(&path)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reason = if subcommand == "run" {
+            "enable flow.demand_driven"
+        } else {
+            "unsupported flow version 3"
+        };
+        assert!(message.contains(reason), "{message}");
+    }
     let bad = home.join("bad.json");
     fs::write(
         &bad,

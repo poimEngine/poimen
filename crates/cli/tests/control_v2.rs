@@ -1285,7 +1285,9 @@ fn an_agent_never_sees_a_conversation() {
     let path = Path::new(&socket);
     let mut c = ControlClient::connect_until(path, deadline()).unwrap();
     for method in v2::CAPABILITIES.iter().filter(|m| {
-        m.starts_with("thread_") || m.starts_with("attachment_") || m.starts_with("attention_")
+        ["thread_", "attachment_", "attention_", "fanout_"]
+            .iter()
+            .any(|p| m.starts_with(p))
     }) {
         assert!(!c.supports(method));
     }

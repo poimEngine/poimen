@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn direct_signal_targets_only_the_selected_child() {
         use std::os::unix::process::ExitStatusExt;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("3")
             .spawn()
             .unwrap();
