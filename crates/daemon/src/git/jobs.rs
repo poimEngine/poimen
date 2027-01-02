@@ -71,6 +71,12 @@ impl<S: Clone> Jobs<S> {
         lock(&self.map).remove(&request);
     }
 
+    /// Whether it ended, and its last state, while this daemon keeps it.
+    pub(crate) fn state(&self, request: Uuid) -> Option<(bool, S)> {
+        let jobs = lock(&self.map);
+        jobs.get(&request).map(|j| (j.done, j.state.clone()))
+    }
+
     pub(super) fn finish(&self, request: Uuid, state: S) {
         if let Some(job) = lock(&self.map).get_mut(&request) {
             job.state = state;

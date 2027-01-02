@@ -3,7 +3,7 @@
 //! See `docs/architecture/fanout.md`.
 use super::threads::{level, limits, resolve_account};
 use super::*;
-use crate::server::fanout::Picking;
+use crate::server::fanout::{Picking, published, publishing, publishing_attempt};
 use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
     AttemptInfo, AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState,
@@ -542,14 +542,18 @@ impl Session<'_> {
     }
 
     /// Without `confirm`, the pull request the winner would open and a token
-    /// bound to its tree and text. With it, commit exactly that tree and
-    /// publish it through the `poimen pr` flow.
+    /// bound to the attempt, its tree, the text, where it goes and the draft
+    /// flag. With it, commit exactly that tree and publish it through the
+    /// `poimen pr` flow.
     // The controller is not held while Git and GitHub work, which can take
     // minutes: the token and `read-tree` pin what is published, and the
     // store never reopens a picked fan-out. A confirm claims the fan-out
     // (`Picking`), so a second pick is refused before it commits and the
-    // controller does not reopen it meanwhile. The last write holds `DRIVE`
-    // and moves only a done or cancelled fan-out.
+    // controller does not reopen it meanwhile. The publication it starts can
+    // outlive the request: `publishing` keeps holding the fan-out against
+    // another attempt's pick, a discard and the controller until the pick is
+    // recorded. The last write holds `DRIVE` and moves only a done or
+    // cancelled fan-out.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fanout_pick(
         &self,
@@ -569,6 +573,12 @@ impl Session<'_> {
             Some(_) => Some(Picking::claim(fanout).ok_or("conflict")?),
             None => None,
         };
+        // A publication that outlived its request: only its repeat goes on.
+        if confirm.is_some()
+            && publishing_attempt(self.shared, fanout).is_some_and(|a| a != attempt)
+        {
+            return Err("conflict");
+        }
         let row = lock(&self.shared.store).fanout(fanout);
         let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
         self.operator(&row.workspace)?;
@@ -576,6 +586,7 @@ impl Session<'_> {
             FanoutState::Discarded => return Err("conflict"),
             FanoutState::Picked if row.winner != Some(attempt) => return Err("conflict"),
             FanoutState::Picked if confirm.is_some() => {
+                published(fanout);
                 let url = row.pull_request.clone().ok_or("internal")?;
                 let fanout = Box::new(self.compared(row));
                 return Ok(Reply::FanoutPicked { fanout, url });
@@ -615,7 +626,11 @@ impl Session<'_> {
         let (shown, ..) = self.draft((conn, deadline), &workspace, worktree, &asked)?;
         let tree = pending_tree(root)?;
         let d = &shown;
-        let seen = (&tree, &d.title, &d.description, &d.base, &d.remote, fanout);
+        let seen = (
+            (fanout, attempt, unfinished, &tree),
+            (&d.title, &d.description, &d.base, &d.remote),
+            (&d.branch, &d.host, &d.repository),
+        );
         let bytes = serde_json::to_vec(&seen).map_err(|_| "internal")?;
         let token = format!("{:x}", sha2::Sha256::digest(bytes));
         let Some(confirm) = confirm else {
@@ -647,8 +662,12 @@ impl Session<'_> {
         asked.pending = false;
         let (ready, ..) = self.draft(wait, &workspace, worktree, &asked)?;
         let request = Uuid::now_v7();
-        let publishing = (request, ready.version, unfinished);
-        let mut reply = self.pull_publish(wait, workspace.clone(), worktree, publishing, asked)?;
+        let publication = (request, ready.version, unfinished);
+        let mut reply = self.pull_publish(wait, workspace.clone(), worktree, publication, asked)?;
+        // Admitted: it holds the fan-out until the pick is recorded.
+        if matches!(reply, Reply::PullPublication { .. }) {
+            publishing(fanout, attempt, request);
+        }
         let until = Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?));
         while let Reply::PullPublication { publication } = &reply
             && publication.phase == Phase::Running
@@ -686,6 +705,7 @@ impl Session<'_> {
         if !picked.map_err(|_| "internal")? {
             return Err("conflict");
         }
+        published(fanout);
         // So `poimen pr watch` brings CI feedback back to the winner's thread.
         if let Some(thread) = winner.thread {
             let every = crate::store::pr_feedback::DEFAULT_POLL_INTERVAL_SECS;
@@ -713,6 +733,10 @@ impl Session<'_> {
         self.thread_operator()?;
         // Not while a pick publishes; and the controller does not reopen it.
         let _claim = Picking::claim(fanout).ok_or("conflict")?;
+        // Nor while a publication that outlived its pick's request goes on.
+        if publishing_attempt(self.shared, fanout).is_some() {
+            return Err("conflict");
+        }
         let row = lock(&self.shared.store).fanout(fanout);
         let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
         self.operator(&row.workspace)?;

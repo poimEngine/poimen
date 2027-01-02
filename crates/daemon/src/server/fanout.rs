@@ -8,7 +8,7 @@ use super::{Shared, checks, lock};
 use crate::store::fanouts::{AttemptChange, AttemptRow, FanoutRow};
 use poimen_protocol::v2::fanout::{AttemptState, ChecksState, FanoutState, short_id};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -44,6 +44,40 @@ impl Drop for Picking {
     }
 }
 
+/// The publication a confirmed pick started, by fan-out: the attempt and the
+/// request. Kept until the pick is recorded; it outlives the request, which a
+/// slow push can outlast. Lock order: after `PICKING`.
+// ponytail: in memory, like the publication jobs; a restart forgets both.
+static PUBLISHING: Mutex<BTreeMap<Uuid, (u8, Uuid)>> = Mutex::new(BTreeMap::new());
+
+/// A pick of `attempt` started publishing `request`.
+pub(in crate::server) fn publishing(fanout: Uuid, attempt: u8, request: Uuid) {
+    lock(&PUBLISHING).insert(fanout, (attempt, request));
+}
+
+/// The pick was recorded: its publication no longer holds the fan-out.
+pub(in crate::server) fn published(fanout: Uuid) {
+    lock(&PUBLISHING).remove(&fanout);
+}
+
+/// The attempt whose publication still runs, or created a pull request the
+/// fan-out does not record yet. Only a repeat of that pick may go on.
+pub(in crate::server) fn publishing_attempt(shared: &Shared, fanout: Uuid) -> Option<u8> {
+    let mut all = lock(&PUBLISHING);
+    let (attempt, request) = *all.get(&fanout)?;
+    let live = shared
+        .git
+        .publications
+        .state(request)
+        .is_some_and(|(done, p)| {
+            !done || p.phase == poimen_protocol::v2::pulls::PullPublicationPhase::Published
+        });
+    if !live {
+        all.remove(&fanout);
+    }
+    live.then_some(attempt)
+}
+
 /// The ids of one attempt's thread and of its first message, the same after
 /// a restart. A message cannot reuse its thread's id, and both must be UUIDv7:
 /// the fan-out's time, then a hash of the fan-out, the index and the part.
@@ -62,10 +96,11 @@ fn attempt_request_id(fanout: Uuid, index: u8) -> (Uuid, Uuid) {
 }
 
 pub(crate) fn start(shared: Weak<Shared>) -> io::Result<()> {
-    // A check that was running when the daemon stopped runs again.
+    // A check that was running when the daemon stopped runs again, or, in a
+    // fan-out that ended meanwhile, shows as not run.
     if let Some(shared) = shared.upgrade() {
         let store = lock(&shared.store);
-        for row in store.active_fanouts()? {
+        for row in store.fanouts(None)? {
             for a in row
                 .attempts
                 .iter()
@@ -131,11 +166,13 @@ fn reopen(shared: &Shared, row: &FanoutRow) {
                 && a.thread.is_some_and(|t| continued(shared, a, t))
         })
         .collect();
-    // A pick under way keeps it done: it is publishing what it compared. A
-    // discard keeps it done too: it is removing what it listed.
+    // A pick under way keeps it done: it is publishing what it compared, even
+    // after its request ended. A discard keeps it done too: it is removing
+    // what it listed.
     let picking = lock(&PICKING);
     if again.is_empty()
         || picking.contains(&row.fanout)
+        || publishing_attempt(shared, row.fanout).is_some()
         || lock(&shared.store).reopen_fanout(row.fanout).ok() != Some(true)
     {
         return;
@@ -289,20 +326,22 @@ fn follow(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Attempt
     }
     // Read before the phase: a turn that begins in between shows as working.
     let last_turn = lock(&shared.store).last_turn(thread).ok().flatten();
-    let info = match operator.attempt_thread_info(thread) {
-        Ok(info) => info,
-        Err(code) => return set(shared, fanout, index, AttemptState::Failed, code),
+    // A running attempt only ends. A thread gone for good fails it; any other
+    // error is read again next pass.
+    let (next, reason) = match operator.attempt_thread_info(thread) {
+        Ok(info) => match (info.phase.as_str(), info.reason.as_str()) {
+            ("idle", "done") => (AttemptState::Finished, info.reason),
+            ("idle", "cancelled") => (AttemptState::Stopped, info.reason),
+            ("idle", "failed") => (AttemptState::Failed, info.reason),
+            _ => return,
+        },
+        Err("not_found") => (AttemptState::Failed, "not_found".to_owned()),
+        Err(_) => return,
     };
-    // A running attempt only ends.
-    let next = match (info.phase.as_str(), info.reason.as_str()) {
-        ("idle", "done") => AttemptState::Finished,
-        ("idle", "cancelled") => AttemptState::Stopped,
-        ("idle", "failed") => AttemptState::Failed,
-        _ => return,
-    };
+    // So `continued` does not take the turn it ended with for a new one.
     let seen = AttemptChange::LastTurn(last_turn);
     let _ = lock(&shared.store).update_attempt(fanout, index, seen);
-    set(shared, fanout, index, next, &info.reason);
+    set(shared, fanout, index, next, &reason);
 }
 
 /// Someone kept an ended attempt going in `:chat`: its thread works now, or

@@ -396,15 +396,17 @@ impl Store {
         if changed != 1 {
             return Ok(false);
         }
+        // A picked fan-out stays picked: its pull request exists.
         tx.execute(
-            "UPDATE fanouts SET updated_ms=?3, state=CASE WHEN EXISTS
+            "UPDATE fanouts SET updated_ms=?3, state=CASE WHEN state=?5 OR EXISTS
                  (SELECT 1 FROM fanout_attempts WHERE fanout_uid=?1 AND state<>?2)
              THEN state ELSE ?4 END WHERE uid=?1",
             params![
                 uid,
                 discarded,
                 now_ms() as i64,
-                word(FanoutState::Discarded)?
+                word(FanoutState::Discarded)?,
+                word(FanoutState::Picked)?
             ],
         )
         .map_err(db_err)?;
@@ -592,6 +594,19 @@ mod tests {
         let row = db.fanout(uid).unwrap().unwrap();
         assert_eq!(row.state, FanoutState::Discarded);
         assert_eq!(row.attempts[1].state, AttemptState::Discarded);
+
+        // A picked one keeps its pull request, whatever is discarded.
+        let picked = Uuid::from_u128(14);
+        db.create_fanout(&new(14, "w1")).unwrap();
+        db.set_fanout(picked, FanoutState::Done, None, None)
+            .unwrap();
+        let url = "https://github.com/o/r/pull/1";
+        assert!(db.pick_fanout(picked, 1, url).unwrap());
+        assert!(db.discard_attempt(picked, 1).unwrap());
+        assert!(db.discard_attempt(picked, 2).unwrap());
+        let row = db.fanout(picked).unwrap().unwrap();
+        assert_eq!(row.state, FanoutState::Picked);
+        assert!(db.pick_fanout(picked, 1, url).unwrap());
     }
 
     #[test]

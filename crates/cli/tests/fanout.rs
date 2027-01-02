@@ -328,6 +328,39 @@ fn checks_run_on_finished_attempts() {
 }
 
 #[test]
+fn a_check_cut_by_a_restart_does_not_stay_running() {
+    let mut d = Daemon::start("checkrestart");
+    let Operation::FanoutStart {
+        workspace,
+        request_id,
+        cwd,
+        task,
+        attempts,
+        ..
+    } = d.start_op(Uuid::now_v7(), &d.repo, "write", &["complete", "cancel"])
+    else {
+        panic!()
+    };
+    let checks = ["sleep", "20"].map(String::from).to_vec();
+    d.call(Operation::FanoutStart {
+        workspace,
+        request_id,
+        cwd,
+        task,
+        attempts,
+        checks,
+    });
+    d.wait(request_id, "the check did not start", |i| {
+        i.attempts[0].checks == ChecksState::Running
+    });
+    d.call(Operation::FanoutCancel { fanout: request_id });
+    d.crash();
+    let info = d.get(request_id);
+    assert_eq!(info.state, FanoutState::Cancelled);
+    assert_eq!(info.attempts[0].checks, ChecksState::None);
+}
+
+#[test]
 fn start_is_refused_before_anything_is_created() {
     let d = Daemon::start("refused");
     let refused = |cwd: &Path, task: &str, vendors: &[&str]| {
@@ -936,6 +969,92 @@ fn a_pick_cut_by_its_deadline_is_finished_by_repeating_it() {
     assert_eq!(posts(&d), 1);
 }
 
+/// Send `op` with a request that ends after 3 s, while the push takes 6.
+fn cut(d: &Daemon, op: Operation) {
+    fs::write(d.root.join("push-delay"), "6").unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let cut = ControlClient::connect_until(&d.socket(), end)
+        .unwrap()
+        .call_until(op, end);
+    assert!(cut.is_err(), "{cut:?}");
+}
+
+#[test]
+fn a_publication_outliving_its_pick_keeps_another_attempt_out() {
+    let (d, done) = picking_from("outlive", &["writes", "writes"]);
+    let tokens = [1, 2].map(|n| preview_of(&d, done.fanout, n).1);
+    cut(&d, pick_op(&d, done.fanout, 1, Some(&tokens[0]), true));
+    let other = || d.try_call(pick_op(&d, done.fanout, 2, Some(&tokens[1]), true));
+    assert_eq!(other().unwrap_err(), "conflict");
+    // Published but not yet recorded: still only the first pick goes on.
+    until("the pull request was not created", || posts(&d) == 1);
+    assert_eq!(other().unwrap_err(), "conflict");
+    fs::write(d.root.join("push-delay"), "0").unwrap();
+    let again = pick_op(&d, done.fanout, 1, Some(&tokens[0]), true);
+    let Reply::FanoutPicked { fanout, .. } = d.call(again) else {
+        panic!()
+    };
+    assert_eq!(fanout.winner, Some(1));
+    assert_eq!(posts(&d), 1);
+    let branch = done.attempts[0].branch.clone().unwrap();
+    assert_eq!(pushed(&d), format!("refs/heads/{branch}"));
+}
+
+#[test]
+fn a_publication_outliving_its_pick_is_not_discarded() {
+    let (d, done) = picking("outlivediscard");
+    let (_, token) = preview(&d, done.fanout);
+    cut(&d, pick_op(&d, done.fanout, 1, Some(&token), true));
+    for attempts in [&[1][..], &[]] {
+        let refused = d.try_call(discard_op(done.fanout, attempts, None));
+        assert_eq!(refused.unwrap_err(), "conflict");
+    }
+    until("the pull request was not created", || posts(&d) == 1);
+    assert!(worktree(&done, 0).is_dir() && has_branch(&d, &done, 0));
+    assert_eq!(d.get(done.fanout).state, FanoutState::Done);
+}
+
+/// `op` with the operator's own text and draft flag.
+fn worded(mut op: Operation, words: (&str, &str), as_draft: bool) -> Operation {
+    if let Operation::FanoutPick {
+        title,
+        description,
+        draft,
+        ..
+    } = &mut op
+    {
+        (*title, *description) = (Some(words.0.into()), Some(words.1.into()));
+        *draft = as_draft;
+    }
+    op
+}
+
+#[test]
+fn a_pick_token_binds_the_attempt_text_and_draft() {
+    let d = Daemon::start("binds");
+    github(&d);
+    let started = d.fanout_start(&["writes", "writes"]);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let words = ("mine", "my words");
+    let op = |attempt, words, draft, confirm: Option<&str>| {
+        let op = pick_op(&d, done.fanout, attempt, confirm, true);
+        d.try_call(worded(op, words, draft))
+    };
+    let Ok(Reply::FanoutPickPreview { confirm: token, .. }) = op(1, words, false, None) else {
+        panic!()
+    };
+    // Both trees are the same; the branch is not.
+    assert_eq!(op(2, words, false, Some(&token)).unwrap_err(), "conflict");
+    let changed = ("mine", "other words");
+    assert_eq!(op(1, changed, false, Some(&token)).unwrap_err(), "conflict");
+    assert_eq!(op(1, words, true, Some(&token)).unwrap_err(), "conflict");
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+    let Ok(Reply::FanoutPicked { fanout, .. }) = op(1, words, false, Some(&token)) else {
+        panic!()
+    };
+    assert_eq!(fanout.winner, Some(1));
+}
+
 fn discard_op(fanout: Uuid, attempts: &[u8], confirm: Option<&str>) -> Operation {
     Operation::FanoutDiscard {
         fanout,
@@ -1029,6 +1148,16 @@ fn discard_keeps_the_winners_branch() {
     let branch = done.attempts[0].branch.as_deref().unwrap();
     assert_eq!(branch, format!("poimen/fanout-{short}-1"));
     assert_eq!((info.state, info.winner), (FanoutState::Picked, Some(1)));
+    // Every attempt gone, the pull request still is.
+    let (_, rest) = listed(&d, done.fanout, &[]);
+    let info = discard(&d, done.fanout, &[], &rest);
+    assert_eq!(states(&info), [AttemptState::Discarded; 2]);
+    assert_eq!(info.state, FanoutState::Picked);
+    let Reply::FanoutPicked { url, .. } = d.call(pick_op(&d, done.fanout, 1, Some(&token), true))
+    else {
+        panic!()
+    };
+    assert_eq!(url, "https://github.com/acme/tool/pull/9");
 }
 
 #[test]
