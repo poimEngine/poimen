@@ -2408,7 +2408,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             .wait_for_input_or_wake(wait_timeout)
             .map_err(|e| format!("poll error: {e}"))?;
         if wake == WakeResult::Terminal
-            && event::poll(Duration::ZERO).map_err(|e| format!("poll error: {e}"))?
+            && event::poll(Duration::from_millis(5)).map_err(|e| format!("poll error: {e}"))?
         {
             pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
