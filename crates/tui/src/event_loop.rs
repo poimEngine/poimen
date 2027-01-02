@@ -102,51 +102,19 @@ impl UiWakeup {
             return Ok(WakeResult::Timeout);
         }
 
-        // Only multiplex STDIN directly when it is a real TTY (standard terminals and PTY E2E
-        // harnesses). When stdin is redirected, fall back to bounded crossterm polling.
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
-            return self.fallback_poll(timeout);
-        }
-
-        let mut fds = [
-            libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.reader.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                // EINTR (e.g. SIGWINCH resize): wake immediately so crossterm reads the resize.
-                return Ok(WakeResult::Terminal);
+        match poimen_local::wakeup::poll_stdin_and_wakeup(self.reader.as_raw_fd(), timeout)? {
+            poimen_local::wakeup::PollWake::NotTty => self.fallback_poll(timeout),
+            poimen_local::wakeup::PollWake::Timeout => Ok(WakeResult::Timeout),
+            poimen_local::wakeup::PollWake::WakeOnly => {
+                self.clear();
+                Ok(WakeResult::Wakeup)
             }
-            return Err(err);
-        }
-        if rc == 0 {
-            return Ok(WakeResult::Timeout);
-        }
-        if (fds[0].revents & libc::POLLNVAL) != 0 {
-            return self.fallback_poll(timeout);
-        }
-        let woke = (fds[1].revents & libc::POLLIN) != 0;
-        let tty_ready = (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
-        if woke {
-            self.clear();
-        }
-        if tty_ready {
-            Ok(WakeResult::Terminal)
-        } else if woke {
-            Ok(WakeResult::Wakeup)
-        } else {
-            Ok(WakeResult::Timeout)
+            poimen_local::wakeup::PollWake::StdinReady { woke } => {
+                if woke {
+                    self.clear();
+                }
+                Ok(WakeResult::Terminal)
+            }
         }
     }
 
@@ -172,21 +140,7 @@ impl UiWakeup {
         if timeout.is_zero() {
             return Ok(false);
         }
-        let mut pfd = libc::pollfd {
-            fd: self.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(false);
-            }
-            return Err(err);
-        }
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        if poimen_local::wakeup::poll_fd_readable(self.reader.as_raw_fd(), timeout)? {
             self.clear();
             Ok(true)
         } else {
